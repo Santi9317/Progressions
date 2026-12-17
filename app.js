@@ -1,7 +1,8 @@
 /* Progressions. Self-paced days, a 4-week lifting wave, running that follows
-   what you logged, and an optional model that stays inside a $3 weekly cap. */
+   what you logged, and an optional model that stays inside a $3 weekly cap.
+   Adaptive coaching refines load, pacing, runs, and mobility without resetting. */
 
-const APP_VERSION = '6';
+const APP_VERSION = '7';
 const SK = 'prog_v1';
 const FORWARD_PREVIEW_DAYS = 27;
 
@@ -10,8 +11,10 @@ let state = {
   logs:[], legacyLogs:[],
   menu:{choices:{},made:{},bought:{}},
   settings:{unit:'lbs',incKg:2.27,level:'advanced',restSec:90,chime:true},
-  training:{seed:{},loads:{},patternNudge:{},sessionSub:{},blockSub:{},ai:null,welcome:false,carried:false,migrated:false},
-  running:{level:'consistent',daysPerWeek:2,logs:[],ai:null},
+  training:{seed:{},loads:{},patternNudge:{},sessionSub:{},blockSub:{},ai:null,welcome:false,carried:false,migrated:false,coachV7:false},
+  running:{level:'consistent',daysPerWeek:2,logs:[],ai:null,lastProgress:null},
+  mobility:{screen:null,priorities:[],priorityUntil:0,logs:[]},
+  coaching:{shortSession:false,accepted:{},deferred:[]},
   ai:{baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini',key:'',spend:{weekId:'',milli:0},alerts:[]},
   setProgress:{},
   weightUnitFixed:true
@@ -30,8 +33,10 @@ function load(){
       const parsed = JSON.parse(raw);
       state = Object.assign({}, state, parsed);
       state.settings = Object.assign({unit:'lbs',incKg:2.27,level:'advanced',restSec:90,chime:true}, parsed.settings||{});
-      state.training = Object.assign({seed:{},loads:{},patternNudge:{},sessionSub:{},blockSub:{},ai:null,welcome:false,carried:false,migrated:false}, parsed.training||{});
-      state.running = Object.assign({level:'consistent',daysPerWeek:2,logs:[],ai:null}, parsed.running||{});
+      state.training = Object.assign({seed:{},loads:{},patternNudge:{},sessionSub:{},blockSub:{},ai:null,welcome:false,carried:false,migrated:false,coachV7:false}, parsed.training||{});
+      state.running = Object.assign({level:'consistent',daysPerWeek:2,logs:[],ai:null,lastProgress:null}, parsed.running||{});
+      state.mobility = Object.assign({screen:null,priorities:[],priorityUntil:0,logs:[]}, parsed.mobility||{});
+      state.coaching = Object.assign({shortSession:false,accepted:{},deferred:[]}, parsed.coaching||{});
       state.ai = Object.assign({baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini',key:'',spend:{weekId:'',milli:0},alerts:[]}, parsed.ai||{});
     }
   }catch(e){}
@@ -77,6 +82,18 @@ function migrate(){
     state.viewOffset = 0;
     state.setProgress = {};
     state.training.migrated = true;
+  }
+  /* Idempotent coach migration: never reset week, day, loads, logs, or substitutions. */
+  if(!state.training.coachV7){
+    if(!state.mobility || typeof state.mobility !== 'object') state.mobility = {screen:null,priorities:[],priorityUntil:0,logs:[]};
+    if(!Array.isArray(state.mobility.logs)) state.mobility.logs = [];
+    if(!Array.isArray(state.mobility.priorities)) state.mobility.priorities = [];
+    if(!state.coaching || typeof state.coaching !== 'object') state.coaching = {shortSession:false,accepted:{},deferred:[]};
+    if(!state.coaching.accepted || typeof state.coaching.accepted !== 'object') state.coaching.accepted = {};
+    if(!Array.isArray(state.coaching.deferred)) state.coaching.deferred = [];
+    if(typeof state.coaching.shortSession !== 'boolean') state.coaching.shortSession = false;
+    if(state.running && state.running.lastProgress==null) state.running.lastProgress = null;
+    state.training.coachV7 = true;
   }
   commitLoads();
   save();
@@ -149,6 +166,8 @@ function loggedThisBlock(id, week){
 function displayKg(ex, week, dayIdx, slot){
   const d = draft[draftKey(week, dayIdx, slot)];
   if(d && typeof d.weightKg==='number') return d.weightKg;
+  const accepted = state.coaching && state.coaching.accepted && state.coaching.accepted[draftKey(week, dayIdx, slot)];
+  if(accepted && typeof accepted.weightKg==='number') return accepted.weightKg;
   const ai = state.training.ai;
   const blockKey = Math.floor((Math.max(1, week)-1)/4);
   if(ai && ai.blockKey===blockKey && ai.byId && typeof ai.byId[ex.id]==='number' && !loggedThisBlock(ex.id, week)){
@@ -161,11 +180,11 @@ function displayKg(ex, week, dayIdx, slot){
 }
 
 function displayRuns(){
-  const builtin = planRuns(state.running);
+  const builtin = planRuns(state.running, state.logs);
   const ai = state.running.ai;
   const sig = runSignature(state.running);
   if(ai && ai.sig===sig && Array.isArray(ai.sessions) && ai.sessions.length===builtin.sessions.length){
-    return { note:ai.note || builtin.note, pain:builtin.pain, level:builtin.level, days:builtin.days, sessions:ai.sessions, source:'ai' };
+    return { note:ai.note || builtin.note, pain:builtin.pain, level:builtin.level, days:builtin.days, sessions:ai.sessions, source:'ai', progressed:builtin.progressed };
   }
   return Object.assign({ source:'builtin' }, builtin);
 }
@@ -231,6 +250,11 @@ function undoDay(week, dayIdx){
     if(ri>=0) state.running.logs.splice(ri, 1);
     state.running.ai = null;
   }
+  if(removed.mobilityLog && removed.mobilityLog.at){
+    const mi = (state.mobility.logs||[]).findIndex(m=>m.at===removed.mobilityLog.at);
+    if(mi>=0) state.mobility.logs.splice(mi, 1);
+  }
+  state.coaching.deferred = (state.coaching.deferred||[]).filter(d=>!(d.week===week && d.dayIdx===dayIdx));
   rewindIfJustCompleted(week, dayIdx);
   commitLoads();
   save();
@@ -238,12 +262,31 @@ function undoDay(week, dayIdx){
   renderAll();
 }
 
+function collectCoachDetail(week, dayIdx, slot, role){
+  const d = draft[draftKey(week, dayIdx, slot)] || {};
+  if(role!=='main') return { provided:false };
+  const coach = { provided:false };
+  if(Number.isFinite(Number(d.actualReps))) coach.actualReps = Number(d.actualReps);
+  if(d.rir==='3+' || d.rir===3 || d.rir==='3') coach.rir = '3+';
+  else if(d.rir===0||d.rir===1||d.rir===2||d.rir==='0'||d.rir==='1'||d.rir==='2') coach.rir = Number(d.rir);
+  if(typeof d.completed==='boolean') coach.completed = d.completed;
+  else if(d.completed==='yes') coach.completed = true;
+  else if(d.completed==='no') coach.completed = false;
+  if(d.pain) coach.pain = true;
+  coach.provided = Number.isFinite(coach.actualReps) && (coach.rir===0||coach.rir===1||coach.rir===2||coach.rir==='3+') && typeof coach.completed==='boolean';
+  return coach;
+}
+
 function collectLift(week, dayIdx){
   const day = dayTemplate(week, dayIdx);
-  return day.slots.map(s=>{
+  const short = !!(state.coaching && state.coaching.shortSession);
+  const slots = short ? day.slots.filter(s=>s.role==='main') : day.slots;
+  return slots.map(s=>{
     const performed = performedExercise(week, dayIdx, s.slot, s.id, state.training);
     const d = draft[draftKey(week, dayIdx, s.slot)] || {};
     const kg = performed.step==='bw' ? 0 : (typeof d.weightKg==='number' ? d.weightKg : displayKg(performed, week, dayIdx, s.slot));
+    const advice = adviseLift(performed, week, state.logs, state.training, state.settings);
+    const targetReps = (d.repsOverride!=null && d.repsOverride!=='') ? String(d.repsOverride) : (advice.action==='addRep' && state.coaching.accepted[draftKey(week, dayIdx, s.slot)] ? advice.reps : repTarget(performed, day.scheme));
     return {
       slotId:s.slot,
       pattern:performed.pattern,
@@ -251,11 +294,12 @@ function collectLift(week, dayIdx){
       performedId:performed.id,
       name:performed.name,
       weightKg:kg,
-      reps:repTarget(performed, day.scheme),
+      reps:targetReps,
       result:d.result==='short'||d.result==='easy' ? d.result : 'hit',
       setsChecked:state.setProgress[setKey(week, dayIdx, s.slot, performed.id)]||0,
       sets:setsFor(s.role, day.scheme),
-      role:s.role
+      role:s.role,
+      coach:collectCoachDetail(week, dayIdx, s.slot, s.role)
     };
   });
 }
@@ -269,37 +313,119 @@ function logCurrent(){
   if(day.type==='run'){ logRunDay(dayIdx, true); return; }
   if(day.type==='lift'){
     const exercises = collectLift(week, dayIdx);
-    state.logs.push({ v:2, week, dayIdx, type:'lift', name:day.label, date:dateLabel(), timestamp:Date.now(), exercises });
-    exercises.forEach(e=>{ delete state.setProgress[setKey(week, dayIdx, e.slotId, e.performedId)]; });
+    state.logs.push({
+      v:2, week, dayIdx, type:'lift', name:day.label, date:dateLabel(), timestamp:Date.now(),
+      exercises, shortSession:!!(state.coaching && state.coaching.shortSession)
+    });
+    exercises.forEach(e=>{
+      delete state.setProgress[setKey(week, dayIdx, e.slotId, e.performedId)];
+      delete state.coaching.accepted[draftKey(week, dayIdx, e.slotId)];
+      delete draft[draftKey(week, dayIdx, e.slotId)];
+    });
     commitLoads();
   }else{
-    state.logs.push({ v:2, week, dayIdx, type:'mobility', name:'Mobility', date:dateLabel(), timestamp:Date.now() });
+    const mob = collectMobilityLog(week, dayIdx);
+    state.logs.push({
+      v:2, week, dayIdx, type:'mobility', name:'Mobility', date:dateLabel(), timestamp:Date.now(),
+      mobilityLog:mob
+    });
+    if(mob) state.mobility.logs.push(mob);
   }
   advance();
   save();
   stopRest(false);
-  toast(day.type==='mobility' ? 'Rest day logged' : 'Logged. On to the next day.');
+  toast(day.type==='mobility' ? 'Mobility logged' : 'Logged. On to the next day.');
   renderAll();
   afterLog(day.type);
 }
 
-function logRunDay(dayIdx, advanceDay){
+function deferCurrent(){
+  if(state.viewOffset!==0){ toast('Back on the current day first'); return; }
   const week = state.currentWeek;
-  const session = runForDay(week, dayIdx) || { dayIdx, title:'Easy run', minutes:20, kind:'easy' };
+  const dayIdx = state.currentDayIdx;
+  if(isLogged(dayIdx, week)) return;
+  const day = dayTemplate(week, dayIdx);
+  if(day.type==='lift'){ toast('Defer is for runs and mobility so the lift sequence stays intact'); return; }
+  const entry = {
+    v:2, week, dayIdx, type:'deferred', deferredType:day.type,
+    name:day.type==='run' ? 'Run deferred' : 'Mobility deferred',
+    date:dateLabel(), timestamp:Date.now()
+  };
+  state.logs.push(entry);
+  state.coaching.deferred = (state.coaching.deferred||[]).filter(d=>!(d.week===week && d.dayIdx===dayIdx));
+  state.coaching.deferred.push({ week, dayIdx, type:day.type, at:entry.timestamp });
+  advance();
+  save();
+  toast(day.type==='run' ? 'Run parked. Lift sequence unchanged beyond this day.' : 'Mobility parked. Do it standalone when ready.');
+  renderAll();
+}
+
+function collectMobilityLog(week, dayIdx){
+  const d = draft['mob:'+week+':'+dayIdx] || {};
+  const screen = {
+    kneeWallL: d.kneeWallL!=null && d.kneeWallL!=='' ? Number(d.kneeWallL) : (state.mobility.screen && state.mobility.screen.kneeWallL),
+    kneeWallR: d.kneeWallR!=null && d.kneeWallR!=='' ? Number(d.kneeWallR) : (state.mobility.screen && state.mobility.screen.kneeWallR),
+    squatLimit: d.squatLimit || (state.mobility.screen && state.mobility.screen.squatLimit) || '',
+    overhead: d.overhead || (state.mobility.screen && state.mobility.screen.overhead) || ''
+  };
+  if(screen.kneeWallL!=null || screen.kneeWallR!=null || screen.squatLimit || screen.overhead){
+    state.mobility.screen = Object.assign({}, state.mobility.screen||{}, screen, { at:Date.now() });
+    const priorities = mobilityPrioritiesFromScreen(state.mobility.screen);
+    state.mobility.priorities = priorities;
+    state.mobility.priorityUntil = Date.now() + 14*24*60*60*1000;
+  }
+  return {
+    at:Date.now(), week, dayIdx,
+    limitation: d.limitation || '',
+    before: d.before || '',
+    after: d.after || '',
+    priorities:(state.mobility.priorities||[]).slice(),
+    screen:Object.assign({}, state.mobility.screen||{})
+  };
+}
+
+function logRunDay(dayIdx, advanceDay, weekOpt){
+  const week = Number.isFinite(weekOpt) ? weekOpt : state.currentWeek;
+  const session = runForDay(week, dayIdx) || { dayIdx, title:'Easy run', minutes:20, kind:'easy', role:'flexible' };
   const d = draft['run:'+week+':'+dayIdx] || {};
   const minutes = Math.max(1, Math.round(Number(d.minutes)||session.minutes));
   const km = d.km ? Math.round(Number(d.km)*100)/100 : 0;
-  const rpe = Math.min(10, Math.max(1, Math.round(Number(d.rpe)||5)));
+  const hasRpe = d.rpe!=null && d.rpe!=='';
+  const rpe = hasRpe ? Math.min(10, Math.max(1, Math.round(Number(d.rpe)))) : null;
   let entry = (state.running.logs||[]).find(r=>r.week===week && r.dayIdx===dayIdx);
   if(!entry){
-    entry = { at:Date.now(), week, dayIdx, minutes, km, rpe, pain:!!d.pain, title:session.title };
+    entry = {
+      at:Date.now(), week, dayIdx, minutes, km,
+      rpe: rpe==null ? undefined : rpe,
+      pain:!!d.pain, title:session.title, kind:session.kind, role:session.role||null
+    };
     state.running.logs.push(entry);
+    const plan = displayRuns();
+    if(plan.progressed) state.running.lastProgress = plan.progressed;
     state.running.ai = null;
   }
-  const completeDay = advanceDay || (dayIdx===state.currentDayIdx && !isLogged(dayIdx, week));
-  if(completeDay && !isLogged(dayIdx, week)){
+  const existing = logEntry(week, dayIdx);
+  const deferred = existing && existing.type==='deferred';
+  const completeDay = advanceDay || (dayIdx===state.currentDayIdx && !isLogged(dayIdx, week)) || deferred;
+  if(deferred){
+    existing.type = 'run';
+    existing.name = session.title;
+    existing.run = entry;
+    existing.date = dateLabel();
+    existing.timestamp = Date.now();
+    state.coaching.deferred = (state.coaching.deferred||[]).filter(d=>!(d.week===week && d.dayIdx===dayIdx));
+  }else if(completeDay && !isLogged(dayIdx, week)){
     state.logs.push({ v:2, week, dayIdx, type:'run', name:session.title, date:dateLabel(), timestamp:Date.now(), run:entry });
     if(dayIdx===state.currentDayIdx) advance();
+  }
+  if(session.mobility && d.logMobility){
+    const mob = collectMobilityLog(week, dayIdx);
+    entry.mobilityAttached = true;
+    if(mob){
+      state.mobility.logs.push(mob);
+      const dayLog = logEntry(week, dayIdx);
+      if(dayLog) dayLog.mobilityLog = mob;
+    }
   }
   save();
   stopRest(false);
@@ -359,12 +485,16 @@ function renderToday(){
   const logged = logEntry(week, dayIdx);
   const preview = state.viewOffset>0;
   let html = '';
+  if(state.viewOffset===0) html += renderCoachBrief(week, dayIdx);
   if(preview) html += '<p class="menu-hint">Preview. Logging stays on the current day.</p>';
   if(state.training.carried && state.training.welcome && day.type==='lift'){
     html += '<p class="menu-hint">Change any weight. What you log is what the next week is built from.</p>';
   }
+  if(logged && logged.type==='deferred'){
+    html += '<p class="menu-hint">This '+esc(logged.deferredType)+' was deferred. Log it here or from the Run tab without advancing the lift sequence again.</p>';
+  }
   if(day.type==='lift') html += renderLiftDay(week, dayIdx, day, logged);
-  else if(day.type==='run') html += renderRunDay(week, dayIdx, logged);
+  else if(day.type==='run' || (logged && logged.deferredType==='run')) html += renderRunDay(week, dayIdx, logged);
   else html += renderMobilityDay(week, dayIdx, day, logged);
   html += renderNutritionCard(week, dayIdx, day);
   host.innerHTML = html;
@@ -372,20 +502,76 @@ function renderToday(){
   if(hd) hd.textContent = new Date().toLocaleDateString('en-US',{month:'short',day:'numeric'});
 }
 
+function renderCoachBrief(week, dayIdx){
+  const plan = displayRuns();
+  const pace = pacingAdvice(state.logs, Date.now());
+  const nextLift = nextLiftDay(week, dayIdx);
+  let liftLine = 'Next lift: stay on the current sequence.';
+  if(nextLift){
+    const day = dayTemplate(nextLift.week, nextLift.dayIdx);
+    const main = day.slots.find(s=>s.role==='main');
+    const performed = main ? performedExercise(nextLift.week, nextLift.dayIdx, main.slot, main.id, state.training) : null;
+    const advice = performed ? adviseLift(performed, nextLift.week, state.logs, state.training, state.settings) : null;
+    liftLine = advice
+      ? ('Next lift · '+day.label+': '+advice.reason)
+      : ('Next lift · '+day.label);
+  }
+  const runLines = plan.sessions.filter(s=>s.role==='conversational'||s.role==='flexible'||s.dayIdx===1||s.dayIdx===4)
+    .slice(0,2)
+    .map(s=>s.title+' · '+s.minutes+' min · '+(s.kind==='quality'?'strides option':'conversational/easy'));
+  const priorities = activeMobilityPriorities();
+  const mobLine = mobilityFocusText(priorities);
+  let html = '<div class="coach-brief" id="coach-brief">';
+  html += '<div class="coach-brief-title">What changed and why</div>';
+  html += '<p>'+esc(liftLine)+'</p>';
+  html += '<p>'+esc(runLines.join(' · '))+'. '+esc(plan.note)+'</p>';
+  html += '<p>'+esc(mobLine)+'</p>';
+  html += '<p class="ex-note">'+esc(pace.note)+' Lifts logged this calendar week: '+pace.liftsThisWeek+'.</p>';
+  html += '</div>';
+  return html;
+}
+
+function nextLiftDay(week, dayIdx){
+  for(let abs=(week-1)*7+dayIdx; abs<(week-1)*7+dayIdx+14; abs++){
+    const w = Math.floor(abs/7)+1;
+    const d = abs%7;
+    if(dayTemplate(w, d).type!=='lift') continue;
+    const log = logEntry(w, d);
+    if(!log) return { week:w, dayIdx:d };
+  }
+  return null;
+}
+
+function activeMobilityPriorities(){
+  if(state.mobility.priorityUntil && Date.now()>state.mobility.priorityUntil) return ['control'];
+  return (state.mobility.priorities && state.mobility.priorities.length) ? state.mobility.priorities : ['control'];
+}
+
 function renderLiftDay(week, dayIdx, day, logged){
   const tags = day.tags.map(t=>'<span class="info-tag tag-lift">'+esc(t)+'</span>').join('');
-  let body = '<div class="section-block"><div class="info-card" style="border-bottom:0.5px solid var(--border)"><div>'+tags+'</div><p style="margin-top:8px">'+esc(day.scheme.reps)+' on the main lifts · rest '+Math.round(day.scheme.restMain/60)+' min. '+esc(finisherText(day.scheme))+'</p></div>';
+  const shortOn = !!(state.coaching && state.coaching.shortSession);
+  let body = '<div class="section-block"><div class="info-card" style="border-bottom:0.5px solid var(--border)"><div>'+tags+'</div><p style="margin-top:8px">'+esc(day.scheme.reps)+' on the main lifts · rest '+Math.round(day.scheme.restMain/60)+' min. '+esc(finisherText(day.scheme))+'</p>';
+  if(!logged){
+    body += '<label class="made-toggle" style="margin-top:10px"><input type="checkbox" data-short-session '+(shortOn?'checked':'')+'> Short session — mains only</label>';
+  }else if(logged.shortSession){
+    body += '<p class="ex-note" style="margin-top:8px">Logged as a short session (mains only).</p>';
+  }
+  body += '</div>';
   body += '<div class="mobility-block"><div class="mobility-title">Prep</div>'+day.mobility.map(m=>'<button type="button" class="mobility-item" data-move="'+esc(m)+'"><span class="mobility-item-left"><span class="mobility-dot"></span><span>'+esc(m)+'</span></span></button>').join('')+'</div>';
-  day.slots.forEach(s=>{
+  const slots = (!logged && shortOn) ? day.slots.filter(s=>s.role==='main') : day.slots;
+  slots.forEach(s=>{
     const prescribed = s.exercise;
     const performed = performedExercise(week, dayIdx, s.slot, s.id, state.training);
     const saved = logged && logged.exercises ? logged.exercises.find(e=>e.slotId===s.slot) : null;
     const ex = saved ? (LIBRARY[saved.performedId]||performed) : performed;
     const sets = setsFor(s.role, day.scheme);
-    const reps = repTarget(ex, day.scheme);
+    const advice = adviseLift(ex, week, state.logs, state.training, state.settings);
+    const d = draft[draftKey(week, dayIdx, s.slot)] || {};
+    const accepted = state.coaching.accepted[draftKey(week, dayIdx, s.slot)];
+    const reps = saved ? (saved.reps||repTarget(ex, day.scheme)) : (d.repsOverride || (accepted && accepted.reps) || repTarget(ex, day.scheme));
     const kg = saved ? saved.weightKg : displayKg(ex, week, dayIdx, s.slot);
     const plate = ex.step==='bw' ? '' : fmtPlate(plateValue(kg, ex, unit()));
-    const result = saved ? (saved.result||'hit') : ((draft[draftKey(week, dayIdx, s.slot)]||{}).result||'hit');
+    const result = saved ? (saved.result||'hit') : (d.result||'hit');
     const swapped = ex.id!==prescribed.id;
     const note = saved ? '' : loadNote(ex, week);
     const checked = saved ? (saved.setsChecked||0) : (state.setProgress[setKey(week, dayIdx, s.slot, ex.id)]||0);
@@ -397,10 +583,19 @@ function renderLiftDay(week, dayIdx, day, logged){
       else pips += '<button type="button" class="set-pip'+(on?' done':'')+'" data-pip="'+i+'" data-day="'+dayIdx+'" data-slot="'+s.slot+'" aria-label="Set '+(i+1)+' of '+esc(ex.name)+'">'+(i+1)+'</button>';
     }
     body += '<article class="lift-card">';
-    body += '<div class="lift-top"><button type="button" class="ex-name-btn" data-info="'+esc(ex.id)+'"><span class="ex-name">'+esc(ex.name)+(swapped?'<span class="tap-arrow">↺</span>':'')+'</span><span class="ex-note">'+esc(PATTERN_LABEL[ex.pattern]||'')+' · '+esc(EQUIP_LABEL[ex.equip]||'')+'</span></button>';
+    body += '<div class="lift-top"><button type="button" class="ex-name-btn" data-info="'+esc(ex.id)+'"><span class="ex-name">'+esc(ex.name)+(swapped?'<span class="tap-arrow">↺</span>':'')+'</span><span class="ex-note">'+esc(PATTERN_LABEL[ex.pattern]||'')+' · '+esc(EQUIP_LABEL[ex.equip]||'')+(s.role==='main'?' · main':'')+'</span></button>';
     if(!logged) body += '<button type="button" class="quiet-btn" data-swap="'+s.slot+'" data-day="'+dayIdx+'">Swap</button>';
     body += '</div>';
     body += '<div class="ex-note" style="margin-top:6px">'+sets+' × '+esc(reps)+(swapped?' · instead of '+esc(prescribed.name):'')+'</div>';
+    if(!logged && s.role==='main'){
+      body += '<div class="coach-advice"><p>'+esc(advice.reason)+'</p>';
+      body += '<p class="ex-note">Evidence: '+esc(advice.evidence)+'</p>';
+      if(!accepted){
+        body += '<div class="coach-actions"><button type="button" class="quiet-btn" data-accept-advice="'+s.slot+'" data-day="'+dayIdx+'">Accept</button>';
+        body += '<span class="ex-note">Or edit the weight to override.</span></div>';
+      }else body += '<p class="ex-note">Suggestion accepted. Edit the plate to override.</p>';
+      body += '</div>';
+    }
     if(ex.step!=='bw'){
       body += '<div class="lift-load"><input class="plate" inputmode="decimal" '+(logged?'disabled':'')+' data-weight="'+s.slot+'" data-day="'+dayIdx+'" aria-label="Weight for '+esc(ex.name)+'" value="'+esc(plate)+'"><span>'+unit()+'</span></div>';
     }else body += '<div class="ex-note">Bodyweight</div>';
@@ -411,11 +606,37 @@ function renderLiftDay(week, dayIdx, day, logged){
       const on = result===r;
       body += '<button type="button" class="'+(on?'on '+r:'')+'" data-result="'+r+'" data-day="'+dayIdx+'" data-slot="'+s.slot+'" '+(logged?'disabled':'')+'>'+r.charAt(0).toUpperCase()+r.slice(1)+'</button>';
     });
-    body += '</div></article>';
+    body += '</div>';
+    if(s.role==='main'){
+      body += renderCoachDetailFields(week, dayIdx, s.slot, saved, d);
+    }
+    body += '</article>';
   });
   body += logButton(week, dayIdx, logged, 'Log workout');
   body += '</div>';
   return body;
+}
+
+function renderCoachDetailFields(week, dayIdx, slot, saved, d){
+  const locked = !!saved;
+  const coach = saved && saved.coach ? saved.coach : d;
+  const actual = coach && coach.actualReps!=null ? coach.actualReps : '';
+  const rir = coach && (coach.rir===0||coach.rir===1||coach.rir===2||coach.rir==='3+'||coach.rir===3) ? (coach.rir===3?'3+':String(coach.rir)) : '';
+  const completed = coach && typeof coach.completed==='boolean' ? (coach.completed?'yes':'no') : (coach && coach.completed) || '';
+  const pain = !!(coach && coach.pain);
+  let html = '<div class="coach-detail">';
+  html += '<div class="ex-note" style="margin-top:8px">Optional final-set detail (targets stay separate from actuals)</div>';
+  html += '<label class="run-field">Actual reps on final work set <input inputmode="numeric" data-coach-reps="'+slot+'" data-day="'+dayIdx+'" value="'+esc(actual)+'" '+(locked?'disabled':'')+'></label>';
+  html += '<label class="run-field">Estimated reps left <select data-coach-rir="'+slot+'" data-day="'+dayIdx+'" '+(locked?'disabled':'')+'>';
+  html += '<option value="">—</option>';
+  ['0','1','2','3+'].forEach(v=>{ html += '<option value="'+v+'"'+(String(rir)===v?' selected':'')+'>'+v+'</option>'; });
+  html += '</select></label>';
+  html += '<label class="run-field">Completed prescribed work at this weight <select data-coach-completed="'+slot+'" data-day="'+dayIdx+'" '+(locked?'disabled':'')+'>';
+  html += '<option value="">—</option><option value="yes"'+(completed==='yes'||completed===true?' selected':'')+'>Yes</option><option value="no"'+(completed==='no'||completed===false?' selected':'')+'>No</option>';
+  html += '</select></label>';
+  html += '<label class="made-toggle"><input type="checkbox" data-coach-pain="'+slot+'" data-day="'+dayIdx+'" '+(pain?'checked':'')+' '+(locked?'disabled':'')+'> Pain on this movement</label>';
+  html += '</div>';
+  return html;
 }
 
 function loadNote(ex){
@@ -440,24 +661,34 @@ function renderRunDay(week, dayIdx, logged){
   const plan = displayRuns();
   const session = plan.sessions.find(s=>s.dayIdx===dayIdx) || plan.sessions[0];
   const saved = logged && logged.run;
+  const deferred = logged && logged.type==='deferred';
+  const locked = !!(saved && !deferred);
   const d = draft['run:'+week+':'+dayIdx] || {};
   const minutes = saved ? saved.minutes : (d.minutes||session.minutes);
   const km = saved ? (saved.km||'') : (d.km||'');
-  const rpe = saved ? saved.rpe : (d.rpe||5);
+  const rpe = saved && saved.rpe!=null ? saved.rpe : (d.rpe!=null ? d.rpe : '');
   const pain = saved ? saved.pain : !!d.pain;
-  const source = plan.source==='ai' ? 'Adjusted by the model' : 'Built-in plan';
+  const source = plan.source==='ai' ? 'Model explanation only — rules stay built-in' : 'Built-in plan';
   let html = '<div class="section-block"><div class="info-card">';
-  html += '<span class="info-tag tag-burn">'+esc(session.kind==='quality'?'Quality':'Easy')+'</span><span class="info-tag tag-rest">'+esc(source)+'</span>';
+  html += '<span class="info-tag tag-burn">'+esc(session.role==='conversational'?'Conversational':(session.kind==='quality'?'Strides':'Flexible'))+'</span><span class="info-tag tag-rest">'+esc(source)+'</span>';
   html += '<p style="margin-top:8px"><strong>'+esc(session.title)+'</strong> · '+esc(session.minutes)+' min planned</p>';
   html += '<p>'+esc(session.detail)+'</p>';
   html += '<p class="ex-note">'+esc(plan.note)+'</p></div>';
   html += '<div class="lift-card">';
-  html += fieldNum('Minutes', 'data-run-min', minutes, logged);
-  html += fieldNum('Kilometers', 'data-run-km', km, logged);
-  html += '<label class="run-field">Effort <select data-run-rpe '+(logged?'disabled':'')+'>'+rpeOptions(rpe)+'</select></label>';
-  html += '<label class="made-toggle" style="margin-top:8px"><input type="checkbox" data-run-pain '+(pain?'checked':'')+' '+(logged?'disabled':'')+'> Something hurt</label>';
+  html += fieldNum('Minutes', 'data-run-min', minutes, locked);
+  html += fieldNum('Kilometers', 'data-run-km', km, locked);
+  html += '<label class="run-field">Effort (optional) <select data-run-rpe '+(locked?'disabled':'')+'><option value="">Unknown</option>'+rpeOptions(rpe)+'</select></label>';
+  html += '<label class="made-toggle" style="margin-top:8px"><input type="checkbox" data-run-pain '+(pain?'checked':'')+' '+(locked?'disabled':'')+'> Something hurt</label>';
+  if(session.mobility && !locked){
+    html += '<label class="made-toggle"><input type="checkbox" data-run-mobility '+(d.logMobility?'checked':'')+'> Also log the 20-min mobility block</label>';
+  }
   html += '</div>';
-  html += logButton(week, dayIdx, logged, 'Log run');
+  if(session.mobility) html += renderMobilityBlock(week, dayIdx, locked, true);
+  if(!locked && state.viewOffset===0 && week===state.currentWeek && dayIdx===state.currentDayIdx && !deferred){
+    html += '<button type="button" class="quiet-btn" data-defer="1" style="width:100%;margin:8px 0">Defer run — do next lift in sequence</button>';
+  }
+  if(deferred && !saved) html += '<button type="button" class="log-btn ready" data-log-run="'+dayIdx+'" data-log-run-week="'+week+'" style="width:100%">Log deferred run</button>';
+  else html += logButton(week, dayIdx, locked ? logged : null, 'Log run');
   html += '</div>';
   return html;
 }
@@ -472,10 +703,77 @@ function rpeOptions(selected){
 }
 
 function renderMobilityDay(week, dayIdx, day, logged){
-  let html = '<div class="section-block"><div class="info-card"><span class="info-tag tag-flex">Mobility</span><span class="info-tag tag-rest">Rest from lifting</span><p style="margin-top:8px">Easy ranges of motion. This is the recovery day. A short walk is fine. The optional longer run, when you have one, is on the Run tab.</p></div>';
-  html += '<div class="mobility-block"><div class="mobility-title">Flow</div>'+day.items.map(m=>'<button type="button" class="mobility-item" data-move="'+esc(m)+'"><span class="mobility-item-left"><span class="mobility-dot"></span><span>'+esc(m)+'</span></span></button>').join('')+'</div>';
-  html += logButton(week, dayIdx, logged, 'Log rest day');
+  const deferred = logged && logged.type==='deferred';
+  const locked = !!(logged && logged.type==='mobility');
+  let html = '<div class="section-block"><div class="info-card"><span class="info-tag tag-flex">Mobility</span><span class="info-tag tag-rest">Coaching session</span>';
+  html += '<p style="margin-top:8px">About '+MOBILITY_COACH.durationMin+' minutes. Standalone today, or attach it to the conversational run when that lands first. Do not push through sharp pain. This screen does not diagnose causes.</p>';
+  html += '<p class="ex-note">'+esc(mobilityFocusText(activeMobilityPriorities()))+'</p></div>';
+  html += renderMobilityBlock(week, dayIdx, locked, false);
+  if(!locked && state.viewOffset===0 && week===state.currentWeek && dayIdx===state.currentDayIdx && !deferred){
+    html += '<button type="button" class="quiet-btn" data-defer="1" style="width:100%;margin:8px 0">Defer mobility — continue the lift sequence</button>';
+  }
+  if(deferred && !locked){
+    html += '<button type="button" class="log-btn ready" data-log-mobility="'+dayIdx+'" data-log-mobility-week="'+week+'" style="width:100%">Log deferred mobility</button>';
+  }else{
+    html += logButton(week, dayIdx, locked ? logged : null, 'Log mobility');
+  }
   html += '</div>';
+  return html;
+}
+
+function logMobilityDay(dayIdx, weekOpt){
+  const week = Number.isFinite(weekOpt) ? weekOpt : state.currentWeek;
+  const existing = logEntry(week, dayIdx);
+  const mob = collectMobilityLog(week, dayIdx);
+  if(existing && existing.type==='deferred'){
+    existing.type = 'mobility';
+    existing.name = 'Mobility';
+    existing.mobilityLog = mob;
+    existing.date = dateLabel();
+    existing.timestamp = Date.now();
+    state.coaching.deferred = (state.coaching.deferred||[]).filter(d=>!(d.week===week && d.dayIdx===dayIdx));
+  }else if(!isLogged(dayIdx, week)){
+    state.logs.push({ v:2, week, dayIdx, type:'mobility', name:'Mobility', date:dateLabel(), timestamp:Date.now(), mobilityLog:mob });
+    if(dayIdx===state.currentDayIdx && week===state.currentWeek) advance();
+  }else return;
+  if(mob) state.mobility.logs.push(mob);
+  save();
+  toast('Mobility logged');
+  renderAll();
+}
+
+function renderMobilityBlock(week, dayIdx, locked, attached){
+  const d = draft['mob:'+week+':'+dayIdx] || {};
+  const screen = Object.assign({}, state.mobility.screen||{}, d);
+  const drills = mobilitySessionPlan(activeMobilityPriorities());
+  let html = '<div class="mobility-coach">';
+  html += '<div class="mobility-title">'+(attached?'Attached mobility':'Mobility session')+' · ~'+MOBILITY_COACH.durationMin+' min</div>';
+  html += '<div class="info-card" style="margin-bottom:10px"><div class="ex-note">Quick screen</div>';
+  MOBILITY_COACH.screen.forEach(item=>{
+    if(item.unit){
+      html += '<label class="run-field">'+esc(item.label)+' <input inputmode="decimal" data-mob-screen="'+item.id+'" data-day="'+dayIdx+'" value="'+esc(screen[item.id]!=null?screen[item.id]:'')+'" '+(locked?'disabled':'')+' placeholder="cm"></label>';
+      html += '<p class="ex-note">'+esc(item.cue)+'</p>';
+    }else{
+      html += '<label class="run-field">'+esc(item.label)+' <select data-mob-screen="'+item.id+'" data-day="'+dayIdx+'" '+(locked?'disabled':'')+'>';
+      html += '<option value="">—</option>';
+      (item.options||[]).forEach(opt=>{
+        html += '<option value="'+esc(opt)+'"'+(screen[item.id]===opt?' selected':'')+'>'+esc(opt)+'</option>';
+      });
+      html += '</select></label>';
+      html += '<p class="ex-note">'+esc(item.cue)+'</p>';
+    }
+  });
+  html += '</div>';
+  html += '<div class="mobility-block"><div class="mobility-title">Starter session</div>';
+  drills.forEach(drill=>{
+    html += '<button type="button" class="mobility-item" data-move="'+esc(drill.name+': '+drill.cue+' ('+drill.sets+')')+'"><span class="mobility-item-left"><span class="mobility-dot"></span><span><strong>'+esc(drill.name)+'</strong> · '+esc(drill.sets)+'<br><span class="ex-note">'+esc(drill.cue)+'</span></span></span></button>';
+  });
+  html += '</div>';
+  html += '<div class="lift-card">';
+  html += '<label class="run-field">One limitation today <input data-mob-limitation data-day="'+dayIdx+'" value="'+esc(d.limitation||'')+'" '+(locked?'disabled':'')+' placeholder="e.g. left ankle feels stiff"></label>';
+  html += '<label class="run-field">Before recheck <input data-mob-before data-day="'+dayIdx+'" value="'+esc(d.before||'')+'" '+(locked?'disabled':'')+' placeholder="what felt limited"></label>';
+  html += '<label class="run-field">After recheck <input data-mob-after data-day="'+dayIdx+'" value="'+esc(d.after||'')+'" '+(locked?'disabled':'')+' placeholder="what improved or did not"></label>';
+  html += '</div></div>';
   return html;
 }
 
@@ -512,7 +810,7 @@ function renderLift(){
     html += '<div class="'+(i+1===b.weekInBlock?'on':'')+'"><strong>'+esc(s.name)+'</strong><span>'+esc(s.reps)+'</span></div>';
   });
   html += '</div>';
-  html += '<p class="menu-hint">Four weeks climb from higher reps to a heavy week, in the spirit of a linear microcycle. The menu then changes. Main patterns stay, so strength carries. A new exercise never inherits another lift’s weight. Hit keeps the climb. Short holds you where you were. Easy adds a bit now. Peak week adds the increase when you hit it.</p>';
+  html += '<p class="menu-hint">Four weeks climb from higher reps to a heavy week. Planned week load stays separate from earned progression — the app does not stack both by default. Main patterns stay; a new exercise never inherits another lift’s weight. Optional final-set detail on mains drives the next suggestion. Without that detail, advice stays conservative.</p>';
   if(state.training.ai && state.training.ai.blockKey===Math.floor((week-1)/4) && state.training.ai.note){
     html += '<div class="settings-note">Model note: '+esc(state.training.ai.note)+'</div>';
   }
@@ -575,7 +873,14 @@ function renderRun(){
   runs.forEach(r=>{
     html += '<div class="history-item"><div class="history-date">'+esc(r.title||'Run')+'</div><div class="history-detail">'+r.minutes+' min'+(r.km?' · '+r.km+' km':'')+' · effort '+r.rpe+(r.pain?' · pain':'')+'</div></div>';
   });
-  html += '<p class="menu-hint">Most minutes stay easy, the way polarized running is built. One quicker session shows up only after you are past the new-runner stage, and it sits before the heavy squat day. Pain or an effort of 8 or more shortens the next week.</p>';
+  html += '<p class="menu-hint">Two runs stay in the plan: one conversational, one flexible (easy or relaxed strides). Strides stay away from heavy lower-body days. Duration and intensity move one at a time, only after logged runs support it. Missing effort is unknown, not proof a run felt easy.</p>';
+  const deferredRuns = (state.coaching.deferred||[]).filter(d=>d.type==='run');
+  if(deferredRuns.length){
+    html += '<div style="font-size:13px;font-weight:600;margin:8px 0">Deferred</div>';
+    deferredRuns.forEach(d=>{
+      html += '<button type="button" class="shop-link" data-log-run="'+d.dayIdx+'" data-log-run-week="'+d.week+'" style="margin-bottom:8px">Log deferred run · week '+d.week+' · '+esc(DAY_NAMES[d.dayIdx])+'</button>';
+    });
+  }
   host.innerHTML = html;
 }
 
@@ -1052,15 +1357,23 @@ function coachingExport(source, now = Date.now()){
       programWeek: number(l.week),
       session: label(l.name),
       legacy,
-      exercises: rows(l.exercises).filter(e => e && typeof e === 'object').map(e => ({
-        exercise: label(e.name),
-        exerciseId: legacy ? null : label(e.performedId),
-        weightKg: number(legacy ? e.weight : e.weightKg),
-        targetReps: reps(e.reps),
-        targetSets: number(e.sets),
-        setsChecked: number(e.setsChecked),
-        result: !legacy && ['hit', 'short', 'easy'].includes(e.result) ? e.result : null
-      }))
+      shortSession: !legacy && !!l.shortSession,
+      exercises: rows(l.exercises).filter(e => e && typeof e === 'object').map(e => {
+        const coach = e.coach && typeof e.coach === 'object' ? e.coach : null;
+        return {
+          exercise: label(e.name),
+          exerciseId: legacy ? null : label(e.performedId),
+          weightKg: number(legacy ? e.weight : e.weightKg),
+          targetReps: reps(e.reps),
+          targetSets: number(e.sets),
+          setsChecked: number(e.setsChecked),
+          result: !legacy && ['hit', 'short', 'easy'].includes(e.result) ? e.result : null,
+          actualReps: coach && Number.isFinite(Number(coach.actualReps)) ? Number(coach.actualReps) : null,
+          repsLeft: coach ? (coach.rir==='3+'||coach.rir===3 ? '3+' : (coach.rir===0||coach.rir===1||coach.rir===2 ? coach.rir : null)) : null,
+          completedPrescribed: coach && typeof coach.completed === 'boolean' ? coach.completed : null,
+          pain: coach && typeof coach.pain === 'boolean' ? coach.pain : null
+        };
+      })
     }));
   // The same run can also be embedded in a day log. Read the run list only.
   const running = rows(source.running?.logs).filter(r => r && inWindow(r.at))
@@ -1068,29 +1381,49 @@ function coachingExport(source, now = Date.now()){
       date: date(r.at),
       programWeek: number(r.week),
       session: label(r.title),
+      role: label(r.role),
+      kind: label(r.kind),
       minutes: number(r.minutes),
       distanceKm: Number.isFinite(r.km) && r.km > 0 ? r.km : null,
       effortOutOf10: number(r.rpe),
       painReported: typeof r.pain === 'boolean' ? r.pain : null
     }));
+  const mobility = rows(source.mobility?.logs).filter(m => m && inWindow(m.at))
+    .sort((a,b)=>a.at-b.at).map(m => ({
+      date: date(m.at),
+      programWeek: number(m.week),
+      limitation: label(m.limitation),
+      before: label(m.before),
+      after: label(m.after),
+      priorities: Array.isArray(m.priorities) ? m.priorities : [],
+      screen: m.screen && typeof m.screen === 'object' ? {
+        kneeWallL: number(m.screen.kneeWallL),
+        kneeWallR: number(m.screen.kneeWallR),
+        squatLimit: label(m.screen.squatLimit),
+        overhead: label(m.screen.overhead)
+      } : null
+    }));
   return {
     format: 'progressions-coaching',
-    schemaVersion: 1,
+    schemaVersion: 2,
     window: { days: 42, from: date(since), through: date(now) },
     notes: [
-      'Lifting reps and sets are targets, not measured actual counts. Sets checked are button taps.',
-      'Running effort and duration may contain app defaults if not entered. A null distance means unlogged.',
-      'Legacy lifting entries came from the previous program; check their weights before comparing across versions.'
+      'Lifting target reps and sets are prescriptions, not measured actual counts. Actual reps and reps left are optional coaching fields.',
+      'Sets checked are button taps, not proof every rep was completed.',
+      'Running effort may be null when unknown. A null distance means unlogged. Missing effort is not proof a run felt easy.',
+      'Legacy lifting entries came from the previous program; check their weights before comparing across versions.',
+      'Mobility priorities come from a simple screen and logs; they are not a diagnosis.'
     ],
     lifting,
-    running
+    running,
+    mobility
   };
 }
 
 async function exportForCoaching(){
   const data = coachingExport(state);
-  if(!data.lifting.length && !data.running.length){
-    toast('No lifts or runs logged in the last 6 weeks.');
+  if(!data.lifting.length && !data.running.length && !(data.mobility&&data.mobility.length)){
+    toast('No lifts, runs, or mobility logged in the last 6 weeks.');
     return;
   }
   const filename = 'Progressions-coaching-' + data.window.through + '.json';
@@ -1138,7 +1471,27 @@ function onClick(e){
     return;
   }
   if(t.closest('[data-skip]')){ advance(); save(); renderAll(); return; }
+  if(t.closest('[data-defer]')){ deferCurrent(); return; }
   if(t.closest('[data-log]')){ logCurrent(); return; }
+  const accept = t.closest('[data-accept-advice]');
+  if(accept){
+    const week = viewWeek();
+    const dayIdx = +accept.dataset.day;
+    const slot = +accept.dataset.acceptAdvice;
+    const day = dayTemplate(week, dayIdx);
+    const spec = day.slots.find(s=>s.slot===slot);
+    if(spec){
+      const performed = performedExercise(week, dayIdx, slot, spec.id, state.training);
+      const advice = adviseLift(performed, week, state.logs, state.training, state.settings);
+      state.coaching.accepted[draftKey(week, dayIdx, slot)] = { weightKg:advice.acceptKg, reps:advice.reps, action:advice.action };
+      const key = draftKey(week, dayIdx, slot);
+      draft[key] = Object.assign({ result:'hit' }, draft[key], { weightKg:advice.acceptKg, repsOverride:advice.reps });
+      save();
+      renderToday();
+      toast('Suggestion accepted — edit to override');
+    }
+    return;
+  }
   const unlog = t.closest('[data-unlog]');
   if(unlog){ undoDay(viewWeek(), +unlog.dataset.unlog); return; }
   const pip = t.closest('[data-pip]');
@@ -1206,7 +1559,17 @@ function onClick(e){
     return;
   }
   const logRunBtn = t.closest('[data-log-run]');
-  if(logRunBtn){ logRunDay(+logRunBtn.dataset.logRun, false); return; }
+  if(logRunBtn){
+    const weekOpt = logRunBtn.dataset.logRunWeek!=null ? +logRunBtn.dataset.logRunWeek : undefined;
+    logRunDay(+logRunBtn.dataset.logRun, false, weekOpt);
+    return;
+  }
+  const logMobBtn = t.closest('[data-log-mobility]');
+  if(logMobBtn){
+    const weekOpt = logMobBtn.dataset.logMobilityWeek!=null ? +logMobBtn.dataset.logMobilityWeek : undefined;
+    logMobilityDay(+logMobBtn.dataset.logMobility, weekOpt);
+    return;
+  }
   const pane = t.closest('[data-meals-pane]');
   if(pane){ mealsPane = pane.dataset.mealsPane; renderMeals(); return; }
   if(t.closest('#meals-prev')){ if(mealWeekOffset>-viewWeek()+1){ mealWeekOffset--; renderMeals(); personalizeMeals(false); } return; }
@@ -1232,7 +1595,9 @@ function onClick(e){
     state.training.seed = {}; state.training.loads = {}; state.training.patternNudge = {};
     state.training.sessionSub = {}; state.training.blockSub = {}; state.training.ai = null;
     state.training.carried = false;
-    state.running.logs = []; state.running.ai = null;
+    state.running.logs = []; state.running.ai = null; state.running.lastProgress = null;
+    state.mobility = {screen:null,priorities:[],priorityUntil:0,logs:[]};
+    state.coaching = {shortSession:false,accepted:{},deferred:[]};
     state.currentWeek = 1; state.currentDayIdx = 0; state.viewOffset = 0;
     commitLoads(); save(); renderAll(); toast('History cleared');
   }
@@ -1245,11 +1610,48 @@ function onChange(e){
     if(!isFinite(kg)) return;
     const key = draftKey(viewWeek(), +t.dataset.day, +t.dataset.weight);
     draft[key] = Object.assign({ result:'hit' }, draft[key], { weightKg:kg });
+    delete state.coaching.accepted[key];
+    return;
+  }
+  if(t.matches('[data-short-session]')){
+    state.coaching.shortSession = !!t.checked;
+    save();
+    renderToday();
+    return;
+  }
+  if(t.matches('[data-coach-reps],[data-coach-rir],[data-coach-completed],[data-coach-pain]')){
+    const slot = +(t.dataset.coachReps||t.dataset.coachRir||t.dataset.coachCompleted||t.dataset.coachPain);
+    const dayIdx = +t.dataset.day;
+    const key = draftKey(viewWeek(), dayIdx, slot);
+    const d = draft[key] || { result:'hit' };
+    const root = t.closest('.lift-card') || document.getElementById('day-content');
+    if(root){
+      const reps = root.querySelector('[data-coach-reps="'+slot+'"]');
+      const rir = root.querySelector('[data-coach-rir="'+slot+'"]');
+      const completed = root.querySelector('[data-coach-completed="'+slot+'"]');
+      const pain = root.querySelector('[data-coach-pain="'+slot+'"]');
+      if(reps) d.actualReps = reps.value;
+      if(rir) d.rir = rir.value;
+      if(completed) d.completed = completed.value;
+      if(pain) d.pain = pain.checked;
+    }
+    draft[key] = d;
+    return;
+  }
+  if(t.matches('[data-mob-screen],[data-mob-limitation],[data-mob-before],[data-mob-after]')){
+    const week = viewWeek();
+    const dayIdx = t.dataset.day!=null ? +t.dataset.day : viewDayIndex();
+    const key = 'mob:'+week+':'+dayIdx;
+    const d = draft[key] || {};
+    if(t.matches('[data-mob-screen]')) d[t.dataset.mobScreen] = t.value;
+    if(t.matches('[data-mob-limitation]')) d.limitation = t.value;
+    if(t.matches('[data-mob-before]')) d.before = t.value;
+    if(t.matches('[data-mob-after]')) d.after = t.value;
+    draft[key] = d;
     return;
   }
   if(t.matches('[data-result]')) return;
-  if(t.matches('[data-run-min],[data-run-km],[data-run-rpe],[data-run-pain]')){
-    const card = t.closest('.section-block') || document.getElementById('day-content');
+  if(t.matches('[data-run-min],[data-run-km],[data-run-rpe],[data-run-pain],[data-run-mobility]')){
     const week = viewWeek();
     const dayIdx = viewDayIndex();
     const key = 'run:'+week+':'+dayIdx;
@@ -1260,10 +1662,12 @@ function onChange(e){
       const km = root.querySelector('[data-run-km]');
       const rpe = root.querySelector('[data-run-rpe]');
       const pain = root.querySelector('[data-run-pain]');
+      const mob = root.querySelector('[data-run-mobility]');
       if(min) d.minutes = min.value;
       if(km) d.km = km.value;
       if(rpe) d.rpe = rpe.value;
       if(pain) d.pain = pain.checked;
+      if(mob) d.logMobility = mob.checked;
       draft[key] = d;
     }
     return;

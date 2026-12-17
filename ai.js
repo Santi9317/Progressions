@@ -185,7 +185,7 @@ function liftPrompt(week){
   }));
   return {
     messages:[
-      { role:'system', content:'You adjust week-1 working weights for a lifter. Reply with JSON only: {"note":"","loads":[{"id":"","week1Kg":0}]}. Only include ids you change. Each week1Kg must stay within 10% of the given week1Kg. Do not invent ids. note is one or two sentences.' },
+      { role:'system', content:'You explain lifting recommendations that were already chosen by deterministic rules. Reply with JSON only: {"note":"","loads":[{"id":"","week1Kg":0}]}. Only include ids you comment on. Each week1Kg must stay within 10% of the given week1Kg. Do not invent ids, guess missing reps-left data, or silently rewrite the plan. note is one or two sentences.' },
       { role:'user', content:JSON.stringify({ block:b.block.name, weekInBlock:b.weekInBlock, scheme:b.scheme.name, exercises:rows, recent }) }
     ],
     rows
@@ -193,11 +193,11 @@ function liftPrompt(week){
 }
 
 function runPrompt(){
-  const builtin = planRuns(state.running);
+  const builtin = planRuns(state.running, state.logs);
   return {
     builtin,
     messages:[
-      { role:'system', content:'You adjust a week of running. Reply with JSON only: {"note":"","sessions":[{"day":1,"kind":"easy","minutes":30,"title":"","detail":""}]}. Keep every session within 30% of the given minutes. kind may be "quality" only if the given session is quality. If pain is true, every session stays easy. Do not add sessions.' },
+      { role:'system', content:'You explain a week of running that was already planned by deterministic rules. Reply with JSON only: {"note":"","sessions":[{"day":1,"kind":"easy","minutes":30,"title":"","detail":""}]}. Keep every session within 30% of the given minutes. kind may be "quality" only if the given session is quality. If pain is true, every session stays easy. Do not add sessions, invent missing effort, or override the plan silently.' },
       { role:'user', content:JSON.stringify({
         level:state.running.level,
         days:state.running.daysPerWeek,

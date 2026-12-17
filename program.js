@@ -195,6 +195,69 @@ const MOBILITY = [
   ['Side-lying windmill — 5 each','Figure-4 stretch — 45 sec each','Scapular push-ups — 8','Calf stretch on a step — 30 sec each','Easy walk — 5 min']
 ];
 
+/* Dedicated ~20 min coaching block. Attached to the conversational/easy run,
+   with a standalone option when that run is deferred or moved. */
+const MOBILITY_COACH = {
+  durationMin:20,
+  screen:[
+    { id:'kneeWallL', label:'Knee-to-wall left', cue:'Big toe a fist from the wall. Drive the knee toward the wall without lifting the heel. Note the distance when the heel wants to rise.', unit:'cm' },
+    { id:'kneeWallR', label:'Knee-to-wall right', cue:'Same test on the right. Compare sides; do not force past a sharp pinch.', unit:'cm' },
+    { id:'squatLimit', label:'Slow bodyweight squat', cue:'Take 3 seconds down. What stops you first?', options:['ankles','hips','balance/control','depth feels fine'] },
+    { id:'overhead', label:'Overhead reach', cue:'Arms long overhead while standing tall. Does a shoulder or upper back feel restricted?', options:['feels free','feels restricted'] }
+  ],
+  starter:[
+    { id:'ankle-rocks', name:'Ankle rocks', sets:'2 × 8 / side', cue:'Hands on a wall or rack. Rock the knee forward over the toes. Stop before sharp pain; mild stretch is fine.' },
+    { id:'ninety', name:'Supported 90/90 switches', sets:'2 × 6 / side', cue:'Sit 90/90. Use a hand on the floor for support. Switch sides slowly; chase control, not the deepest twist.' },
+    { id:'split-squat', name:'Paused supported split squat', sets:'2 × 6 / side', cue:'Light hold on a rack. 2-second pause near the bottom. If support makes this clearly easier, keep the support and own the pause.' },
+    { id:'wall-slides', name:'Wall slides', sets:'2 × 8', cue:'Back and arms against the wall. Slide up only as far as ribs stay down and the low back stays quiet.' }
+  ]
+};
+
+function mobilityPrioritiesFromScreen(screen){
+  const out = [];
+  if(!screen || typeof screen !== 'object') return ['control'];
+  const left = Number(screen.kneeWallL);
+  const right = Number(screen.kneeWallR);
+  if(Number.isFinite(left) && Number.isFinite(right) && Math.abs(left-right)>=2){
+    out.push('ankle');
+  }else if((Number.isFinite(left) && left<8) || (Number.isFinite(right) && right<8)){
+    out.push('ankle');
+  }
+  if(screen.squatLimit==='balance/control') out.push('squat_control');
+  else if(screen.squatLimit==='hips') out.push('hip');
+  else if(screen.squatLimit==='ankles' && out.indexOf('ankle')<0) out.push('ankle');
+  if(screen.overhead==='feels restricted') out.push('overhead');
+  if(!out.length) out.push('control');
+  return out.slice(0, 2);
+}
+
+function mobilityFocusText(priorities){
+  const map = {
+    ankle:'ankle rocks and knee-over-toe control',
+    hip:'supported 90/90 and hip rotation control',
+    squat_control:'paused supported split squats for squat control',
+    overhead:'wall slides for overhead reach',
+    control:'slow supported positions before chasing more range'
+  };
+  const list = (priorities&&priorities.length ? priorities : ['control']).map(p=>map[p]||p);
+  if(list.length===1) return 'Priority: '+list[0]+'. Progress one of range, control, or difficulty — not all three.';
+  return 'Priorities: '+list.join('; ')+'. Progress one quality at a time.';
+}
+
+function mobilitySessionPlan(priorities){
+  const focus = priorities&&priorities.length ? priorities : ['control'];
+  const starter = MOBILITY_COACH.starter.slice();
+  const score = id=>{
+    if(focus.indexOf('ankle')>=0 && id==='ankle-rocks') return 0;
+    if(focus.indexOf('hip')>=0 && id==='ninety') return 0;
+    if(focus.indexOf('squat_control')>=0 && id==='split-squat') return 0;
+    if(focus.indexOf('overhead')>=0 && id==='wall-slides') return 0;
+    if(focus.indexOf('control')>=0 && (id==='split-squat'||id==='ninety')) return 1;
+    return 2;
+  };
+  return starter.sort((a,b)=>score(a.id)-score(b.id) || starter.indexOf(a)-starter.indexOf(b));
+}
+
 /* Old plan seeds, in pounds, used only to convert a never-edited legacy save. */
 const LEGACY_LB = [
   { 'Barbell Bench Press':135, 'Incline Dumbbell Press':40, 'Cable Lateral Raises':15, 'Dumbbell Overhead Press':35, 'Cable Tricep Pushdown':40, 'Overhead Tricep Extension':30 },
@@ -325,18 +388,20 @@ function finisherText(scheme){
   return 'Last set: optional rest-pause. Finish the reps, rest 15 seconds, then go again.';
 }
 
-/* Replay every logged set so undo stays honest. `seed` is the starting week-1 weight. */
+/* Replay every logged set so undo stays honest. `seed` is the starting week-1 weight.
+   Entries without a `coach` field keep the original hit/easy/short replay so mid-block
+   saves open with the same suggested weights. New logs set `coach` (even if sparse). */
 function rebuildTraining(logs, seed, settings){
   const loads = Object.assign({}, seed||{});
   const patternNudge = {};
   const training = { loads, patternNudge };
   (logs||[]).filter(l=>l && l.v===2 && l.type==='lift' && l.exercises)
-    .slice().sort((a,b)=>a.week-b.week || a.dayIdx-b.dayIdx)
-    .forEach(l=>applyLogToLoads(l.exercises, l.week, training, settings));
+    .slice().sort((a,b)=>a.week-b.week || a.dayIdx-b.dayIdx || (a.timestamp||0)-(b.timestamp||0))
+    .forEach(l=>applyLogToLoads(l.exercises, l.week, training, settings, l));
   return { loads, patternNudge };
 }
 
-function applyLogToLoads(entries, week, training, settings){
+function applyLogToLoads(entries, week, training, settings, session){
   const peak = blockOf(week).weekInBlock===4;
   const factor = blockOf(week).scheme.factor;
   (entries||[]).forEach(e=>{
@@ -350,14 +415,236 @@ function applyLogToLoads(entries, week, training, settings){
     const result = e.result==='short' || e.result==='easy' ? e.result : 'hit';
     const prev = training.loads[ex.id];
     const step = incKgFor(ex, settings) || e.weightKg*0.02;
-    /* A clean hit keeps the baseline. Plate rounding should not walk it down. */
     if(result==='hit' && typeof prev==='number' && Math.abs(week1-prev)<=step) week1 = prev;
-    if(result==='easy' || (result==='hit' && peak)) week1 += incKgFor(ex, settings);
-    if(peak && result!=='short'){
+    if(e.coach === undefined){
+      /* Legacy path — do not change. */
+      if(result==='easy' || (result==='hit' && peak)) week1 += incKgFor(ex, settings);
+      if(peak && result!=='short'){
+        training.patternNudge[ex.pattern] = (training.patternNudge[ex.pattern]||0)+1;
+      }
+      training.loads[ex.id] = week1;
+      return;
+    }
+    const decision = earnedLoadDecision(e, ex, week, training, settings, session);
+    if(decision.delta) week1 += decision.delta;
+    if(decision.nudge && peak && result!=='short'){
       training.patternNudge[ex.pattern] = (training.patternNudge[ex.pattern]||0)+1;
     }
     training.loads[ex.id] = week1;
   });
+}
+
+function parseRepRange(reps){
+  const m = String(reps||'').match(/(\d+)\s*[–-]\s*(\d+)/);
+  if(m) return { lo:+m[1], hi:+m[2] };
+  const n = String(reps||'').match(/(\d+)/);
+  if(n) return { lo:+n[1], hi:+n[1] };
+  return null;
+}
+
+function coachFields(entry){
+  const c = entry && entry.coach;
+  if(!c || typeof c !== 'object') return { provided:false };
+  const rirRaw = c.rir;
+  const rir = rirRaw==='3+' || rirRaw===3 ? 3 : (rirRaw===0||rirRaw===1||rirRaw===2 ? +rirRaw : null);
+  const actualReps = Number.isFinite(Number(c.actualReps)) ? Number(c.actualReps) : null;
+  const completed = typeof c.completed === 'boolean' ? c.completed : null;
+  const pain = !!c.pain;
+  const provided = actualReps!=null && rir!=null && completed!=null;
+  return { provided, actualReps, rir, completed, pain };
+}
+
+function sameEquipment(a, b){
+  return !!(a && b && a.equip && a.equip===b.equip);
+}
+
+function comparablePhase(weekA, weekB){
+  return blockOf(weekA).weekInBlock === blockOf(weekB).weekInBlock;
+}
+
+function liftEntriesForExercise(logs, exerciseId){
+  const out = [];
+  (logs||[]).forEach(l=>{
+    if(!l || l.v!==2 || l.type!=='lift' || !l.exercises) return;
+    (l.exercises||[]).forEach(e=>{
+      if(e && e.performedId===exerciseId) out.push({ session:l, entry:e });
+    });
+  });
+  return out.sort((a,b)=>(a.session.timestamp||0)-(b.session.timestamp||0) || a.session.week-b.session.week);
+}
+
+function comparableHistory(logs, ex, week){
+  return liftEntriesForExercise(logs, ex.id).filter(row=>{
+    if(!comparablePhase(row.session.week, week)) return false;
+    const performed = LIBRARY[row.entry.performedId];
+    return sameEquipment(performed, ex);
+  });
+}
+
+/* Earned progression only — planned wave factors stay in suggestKg. */
+function earnedLoadDecision(entry, ex, week, training, settings, session){
+  const step = incKgFor(ex, settings);
+  const fields = coachFields(entry);
+  const result = entry.result==='short' || entry.result==='easy' ? entry.result : 'hit';
+  if(fields.pain || entry.pain){
+    return { delta:0, nudge:false, action:'pain-hold', reason:'Pain flagged; no progression for this movement.' };
+  }
+  if(!fields.provided){
+    if(result==='short'){
+      return { delta:0, nudge:false, action:'hold', reason:'Short without reps-left detail; holding load and reassessing.' };
+    }
+    /* Conservative when detail is missing: keep baseline, rely on the planned week factor. */
+    return { delta:0, nudge:result!=='short', action:'hold', reason:'No final-set detail logged; keeping the load conservative.' };
+  }
+  const range = parseRepRange(entry.reps || repTarget(ex, blockOf(week).scheme));
+  const atTop = range ? fields.actualReps >= range.hi : false;
+  const belowTop = range ? fields.actualReps < range.hi : false;
+  if(result==='short' || fields.completed===false){
+    return { delta:0, nudge:false, action:'hold', reason:'Prescribed work was short or incomplete; holding and reassessing.' };
+  }
+  if(atTop && fields.completed && fields.rir>=2 && step>0){
+    return { delta:step, nudge:true, action:'addLoad', reason:'Top of the rep range with about '+fields.rir+' reps left; earned the smallest load increase.' };
+  }
+  if(belowTop && fields.completed && fields.rir>=2){
+    return { delta:0, nudge:true, action:'addRep', reason:'Clean work with reps left under the top of the range; earn another rep before adding load.' };
+  }
+  if(fields.completed && fields.rir<=1){
+    return { delta:0, nudge:true, action:'hold', reason:'Target hit with '+fields.rir+' rep'+(fields.rir===1?'':'s')+' left; holding load.' };
+  }
+  return { delta:0, nudge:true, action:'hold', reason:'Logged; holding the baseline for the next comparable session.' };
+}
+
+function countRecentMisses(logs, ex, week){
+  const hist = comparableHistory(logs, ex, week).slice(-4);
+  let misses = 0;
+  for(let i=hist.length-1;i>=0;i--){
+    const row = hist[i];
+    const fields = coachFields(row.entry);
+    const short = row.entry.result==='short' || fields.completed===false;
+    if(short) misses++;
+    else break;
+  }
+  return misses;
+}
+
+function adviseLift(ex, week, logs, training, settings){
+  const plannedKg = suggestKg(ex, week, training, settings);
+  const scheme = blockOf(week).scheme;
+  const reps = repTarget(ex, scheme);
+  const range = parseRepRange(reps);
+  const unitLabel = ((settings&&settings.unit)==='kg') ? 'kg' : 'lb';
+  const fmt = kg => {
+    const n = plateValue(kg, ex, (settings&&settings.unit)||'lbs');
+    if((settings&&settings.unit)==='kg') return fmtNum(n)+' kg';
+    return fmtNum(n)+' lb';
+  };
+  if(!ex || ex.step==='bw' || ex.inc==='assist' || ex.inc==='none'){
+    return { weightKg:plannedKg, reps, action:'hold', reason:'Bodyweight or assistance work stays as prescribed.', evidence:'planned session', acceptKg:plannedKg };
+  }
+  const hist = comparableHistory(logs, ex, week);
+  const last = hist.length ? hist[hist.length-1] : null;
+  if(last && (coachFields(last.entry).pain || last.entry.pain)){
+    return {
+      weightKg:plannedKg, reps, action:'pain-hold',
+      reason:'Hold at '+fmt(plannedKg)+': pain was flagged on the last comparable set.',
+      evidence:'pain on week '+last.session.week, acceptKg:plannedKg
+    };
+  }
+  const misses = countRecentMisses(logs, ex, week);
+  if(misses>=2){
+    const step = incKgFor(ex, settings);
+    const reduced = Math.max(0, plannedKg - step);
+    return {
+      weightKg:reduced, reps, action:'reduce',
+      reason:'Drop to '+fmt(reduced)+': missed the same target on '+misses+' comparable sessions.',
+      evidence:misses+' recent shorts on '+ex.name+' at this rep phase',
+      acceptKg:reduced
+    };
+  }
+  if(misses===1){
+    return {
+      weightKg:plannedKg, reps, action:'hold',
+      reason:'Hold at '+fmt(plannedKg)+': one short session — reassess before assuming you are weaker.',
+      evidence:'single short on the last comparable session', acceptKg:plannedKg
+    };
+  }
+  if(!last || last.entry.coach===undefined){
+    return {
+      weightKg:plannedKg, reps, action:'hold',
+      reason:'Use '+fmt(plannedKg)+' for '+reps+': planned week load from your saved baseline.',
+      evidence:last ? 'prior logs without coaching detail' : 'no comparable history yet',
+      acceptKg:plannedKg
+    };
+  }
+  const fields = coachFields(last.entry);
+  if(!fields.provided){
+    return {
+      weightKg:plannedKg, reps, action:'hold',
+      reason:'Hold at '+fmt(plannedKg)+': last log had no final-set detail, so the advice stays conservative.',
+      evidence:'missing actual reps / reps left / completed flag', acceptKg:plannedKg
+    };
+  }
+  const decision = earnedLoadDecision(last.entry, ex, last.session.week, training, settings, last.session);
+  if(decision.action==='addRep' && range){
+    const nextReps = Math.min(range.hi, (fields.actualReps||range.lo)+1);
+    return {
+      weightKg:plannedKg, reps:String(nextReps), action:'addRep',
+      reason:'Try '+nextReps+' reps at '+fmt(plannedKg)+': you were under the top of the range with reps left.',
+      evidence:'last comparable actual '+fields.actualReps+' reps, RIR '+fields.rir,
+      acceptKg:plannedKg
+    };
+  }
+  if(decision.action==='addLoad'){
+    /* Load was already earned into training.loads via replay; plannedKg includes it only through week1.
+       Do not stack another plate on top of the wave factor. */
+    return {
+      weightKg:plannedKg, reps, action:'addLoad',
+      reason:'Use '+fmt(plannedKg)+': earned the smallest increase after finishing the top of the range with reps left.',
+      evidence:'last comparable actual '+fields.actualReps+' reps, RIR '+fields.rir+', completed',
+      acceptKg:plannedKg
+    };
+  }
+  if(decision.action==='hold' && fields.rir!=null && fields.rir<=1){
+    return {
+      weightKg:plannedKg, reps, action:'hold',
+      reason:'Hold at '+fmt(plannedKg)+': you hit the target with '+fields.rir+' rep'+(fields.rir===1?'':'s')+' left.',
+      evidence:'last comparable RIR '+fields.rir, acceptKg:plannedKg
+    };
+  }
+  return {
+    weightKg:plannedKg, reps, action:decision.action||'hold',
+    reason:decision.reason || ('Use '+fmt(plannedKg)+' for '+reps+'.'),
+    evidence:'planned factor for week '+blockOf(week).weekInBlock+' of 4',
+    acceptKg:plannedKg
+  };
+}
+
+function fmtNum(n){
+  if(!isFinite(n)) return '0';
+  if(Math.abs(n-Math.round(n))<0.05) return String(Math.round(n));
+  return String(Math.round(n*100)/100);
+}
+
+function liftsInCalendarWeek(logs, now){
+  now = now || Date.now();
+  const start = new Date(now);
+  const day = (start.getDay()+6)%7; /* Monday=0 */
+  start.setHours(0,0,0,0);
+  start.setDate(start.getDate()-day);
+  const from = start.getTime();
+  const to = from + 7*24*60*60*1000;
+  return (logs||[]).filter(l=>l && l.v===2 && l.type==='lift' && Number.isFinite(l.timestamp) && l.timestamp>=from && l.timestamp<to);
+}
+
+function pacingAdvice(logs, now){
+  const count = liftsInCalendarWeek(logs, now).length;
+  if(count<=2){
+    return { liftsThisWeek:count, note:'About three lifting days in a calendar week is a solid pace. The fourth session can land next week — keep the sequence, do not cram.' };
+  }
+  if(count===3){
+    return { liftsThisWeek:count, note:'Three lifts logged this calendar week. A fourth is fine if recovery feels good; otherwise keep the sequence and continue next week.' };
+  }
+  return { liftsThisWeek:count, note:'Four lifts already this calendar week. Prefer recovery or a short session over rushing the next heavy day.' };
 }
 
 function seedFromLegacy(basePlan, weightUnitFixed){
@@ -396,10 +683,11 @@ function fixLegacyWeights(basePlan, weightUnitFixed){
   return true;
 }
 
-/* Running. Easy-first: most minutes stay conversational. One quality session
-   only for people already running, and it sits the day after upper-body work,
-   before the heavy squat day. Pain or a hard effort trims the week. */
-function planRuns(running){
+/* Two kept runs: a conversational easy run, and a flexible run that can be
+   easy or relaxed strides. Strides stay off the day before heavy lower work.
+   Duration and intensity move one at a time, only after logged support.
+   Missing effort is unknown — never treated as proof the run felt easy. */
+function planRuns(running, liftLogs){
   const level = running && (running.level==='new' || running.level==='experienced') ? running.level : 'consistent';
   const days = running && running.daysPerWeek===3 ? 3 : 2;
   const logs = ((running && running.logs) || []).slice().sort((a,b)=>(a.at||0)-(b.at||0));
@@ -407,45 +695,96 @@ function planRuns(running){
   const pain = recent.some(l=>l && l.pain);
   const finished = recent.filter(l=>l && l.minutes>0 && !l.pain);
   const last3 = finished.slice(-3);
-  const avg = last3.length ? last3.reduce((s,l)=>s+Number(l.minutes),0)/last3.length : 0;
-  const high = last3.length>0 && last3.some(l=>Number(l.rpe)>=8);
+  const knownEffort = last3.filter(l=>Number.isFinite(Number(l.rpe)));
+  const high = knownEffort.some(l=>Number(l.rpe)>=8);
+  const lastRun = logs.length ? logs[logs.length-1] : null;
+  const lastHard = lastRun && Number.isFinite(Number(lastRun.rpe)) && Number(lastRun.rpe)>=8;
+  const legsBeat = legsFeelBeatUp(liftLogs, logs);
   const caps = { new:40, consistent:55, experienced:80 };
-  const floors = { new:15, consistent:20, experienced:25 };
-  const seeds = { new:20, consistent:32, experienced:42 };
-  let easy = avg || seeds[level];
+  const floors = { new:15, consistent:25, experienced:30 };
+  const seeds = { new:20, consistent:32, experienced:40 };
+  let easy = seeds[level];
+  if(last3.length){
+    easy = last3.reduce((s,l)=>s+Number(l.minutes),0)/last3.length;
+  }
   let note;
+  let progressed = null;
   if(pain){
     const minutes = Math.max(10, Math.min(15, Math.round(easy)));
-    note = 'A recent run was marked painful, so this week is short and easy only. Skip the quality session until nothing hurts.';
-    return { note, pain:true, level, days, sessions:fillRuns(days, 'easy', minutes, level) };
+    note = 'A recent run was marked painful, so both runs stay short and conversational. Skip strides until nothing hurts. Attach the 20-minute mobility block to the easy run, or do it standalone.';
+    return {
+      note, pain:true, level, days,
+      sessions:fillCoachRuns(days, minutes, 'easy', level, true)
+    };
   }
-  if(last3.length>=2 && !high){
+  const canBumpTime = last3.length>=2 && knownEffort.length>=2 && !high && !legsBeat;
+  const canAddStrides = level!=='new' && !lastHard && !legsBeat && knownEffort.length>=2 && !high
+    && !recent.some(l=>l && l.kind==='quality' && Number(l.rpe)>=7);
+  if(canBumpTime && !canAddStrides){
     const bump = level==='new' ? 5 : Math.max(3, Math.round(easy*0.08));
     easy += bump;
-    note = level==='new'
-      ? 'You finished recent runs at a moderate effort, so this week adds about 5 minutes.'
-      : 'Recent runs were completed without a high effort, so easy time moves up a little, under 10%.';
-  }else if(high){
-    easy = Math.round(easy*0.9);
-    note = 'A recent run was an 8 or harder. This week trims a little time and keeps the effort easy.';
+    progressed = 'duration';
+    note = 'Recent logged runs support a small time increase. Intensity stays conversational this round.';
+  }else if(canAddStrides && !canBumpTime){
+    progressed = 'intensity';
+    note = 'Recent runs support relaxed strides on the flexible day. Easy duration holds steady.';
+  }else if(canBumpTime && canAddStrides){
+    /* One lever at a time: prefer duration unless the last change was duration. */
+    const lastProgress = running && running.lastProgress;
+    if(lastProgress==='duration'){
+      progressed = 'intensity';
+      note = 'Last time duration moved, so this round keeps time steady and allows relaxed strides on the flexible run.';
+    }else{
+      const bump = level==='new' ? 5 : Math.max(3, Math.round(easy*0.08));
+      easy += bump;
+      progressed = 'duration';
+      note = 'Recent runs support a little more easy time. Strides wait until after a duration step.';
+    }
+  }else if(lastHard || legsBeat){
+    easy = Math.round(easy*0.95);
+    note = lastHard
+      ? 'The last logged run felt hard, so the flexible run stays easy and conversational.'
+      : 'Legs look beat up from recent lifting, so the flexible run stays easy and strides wait.';
+  }else if(knownEffort.length<2 && last3.length>=2){
+    note = 'Recent runs are missing effort ratings, so intensity stays easy. Missing effort is unknown, not proof it felt easy.';
   }else if(level==='new'){
-    note = 'Easy run-walks. Keep it slow enough to speak in full sentences. Add time only after a week you actually finish.';
+    note = 'Two easy conversational runs. Keep it slow enough for full sentences. Add time only after you log finishes.';
   }else{
-    note = 'Starting week. Log the minutes and the effort, and the next week follows what you did.';
+    note = 'Two runs: one conversational, one flexible. Log minutes and effort so the next week can move duration or intensity — one at a time.';
   }
   easy = clamp(Math.round(easy), floors[level], caps[level]);
-  const first = level==='new' ? 'easy' : 'quality';
-  if(level!=='new' && !pain){
-    note += first==='quality' ? ' The quicker session is the day after upper-body lifting, before the heavy squat.' : '';
+  const flexibleKind = (progressed==='intensity' || (level!=='new' && canAddStrides && progressed!=='duration')) && !lastHard && !legsBeat
+    ? 'quality' : 'easy';
+  if(flexibleKind==='quality' && !note.includes('strides')){
+    note += ' Strides sit after upper pull work, away from the heavy squat day.';
   }
-  return { note, pain:false, level, days, sessions:fillRuns(days, first, easy, level) };
+  note += ' A 20-minute mobility block attaches to the conversational run.';
+  const sessions = fillCoachRuns(days, easy, flexibleKind, level, false);
+  return { note, pain:false, level, days, sessions, progressed };
 }
 
-function fillRuns(days, firstKind, easy, level){
-  const sessions = [
-    firstKind==='quality' ? qualitySession(easy, level) : easySession(1, easy, 'Easy run'),
-    easySession(4, easy, 'Easy run')
-  ];
+function legsFeelBeatUp(liftLogs, runLogs){
+  const now = Date.now();
+  const weekAgo = now - 7*24*60*60*1000;
+  const lower = (liftLogs||[]).filter(l=>{
+    if(!l || l.v!==2 || l.type!=='lift' || !l.timestamp || l.timestamp<weekAgo) return false;
+    return (l.exercises||[]).some(e=>{
+      const ex = LIBRARY[e.performedId];
+      if(!ex) return false;
+      if(ex.pattern!=='squat' && ex.pattern!=='hinge' && ex.pattern!=='lunge') return false;
+      const fields = coachFields(e);
+      return e.result==='short' || fields.pain || e.pain || (fields.provided && fields.rir===0);
+    });
+  });
+  return lower.length>0;
+}
+
+function fillCoachRuns(days, easy, flexibleKind, level, forceEasy){
+  const talk = conversationalSession(1, easy, forceEasy);
+  const flex = forceEasy || flexibleKind==='easy'
+    ? easySession(4, easy, 'Flexible easy run')
+    : stridesSession(4, easy, level);
+  const sessions = [talk, flex];
   if(days>=3){
     const cap = level==='experienced' ? 100 : 65;
     sessions.push(easySession(6, clamp(Math.round(easy*1.25), easy, cap), 'Optional longer easy'));
@@ -453,25 +792,29 @@ function fillRuns(days, firstKind, easy, level){
   return sessions;
 }
 
-function easySession(dayIdx, minutes, title){
+function conversationalSession(dayIdx, minutes, allowShort){
+  const mins = allowShort ? clamp(minutes, 10, 55) : clamp(minutes, 20, 55);
   return {
-    dayIdx, kind:'easy', minutes, title,
-    detail:minutes+' min easy, slow enough for full sentences. Walk breaks count. Use a treadmill if the weather is bad.'
+    dayIdx, kind:'easy', role:'conversational', minutes:mins, title:'Conversational run',
+    detail:mins+' min easy and conversational — full sentences the whole time. Walk breaks count. Pair with the 20-minute mobility block when you can.',
+    mobility:true
   };
 }
 
-function qualitySession(easy, level){
-  if(level==='experienced' && easy>=35){
-    const hard = Math.max(8, Math.round(easy*0.35));
-    return {
-      dayIdx:1, kind:'quality', minutes:easy, title:'Tempo',
-      detail:'10 min easy, then '+hard+' min comfortably hard (a few words, not a sentence), then easy to the end. Stop if the legs feel heavy from lifting.'
-    };
-  }
-  const minutes = clamp(easy, 20, 35);
+function easySession(dayIdx, minutes, title){
   return {
-    dayIdx:1, kind:'quality', minutes, title:'Strides',
-    detail:'Easy jog for most of it, with 6 × 20 seconds a little quicker and a full minute of walking between. Stay well short of a sprint.'
+    dayIdx, kind:'easy', role:'flexible', minutes, title:title||'Easy run',
+    detail:minutes+' min easy, slow enough for full sentences. Walk breaks count. Use a treadmill if the weather is bad.',
+    mobility:false
+  };
+}
+
+function stridesSession(dayIdx, easy, level){
+  const minutes = clamp(easy, 20, 40);
+  return {
+    dayIdx, kind:'quality', role:'flexible', minutes, title:'Relaxed strides',
+    detail:'Easy jog for most of '+minutes+' min, with 6 × 20 seconds a little quicker and a full minute of easy between. Stay well short of a sprint. If legs feel heavy, keep the whole run conversational instead.',
+    mobility:false
   };
 }
 

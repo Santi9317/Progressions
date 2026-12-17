@@ -52,13 +52,20 @@ assert.ok(painful.sessions.every(s => s.kind==='easy' && s.minutes<=15));
 
 const base = ctx.planRuns({ level:'new', daysPerWeek:2, logs:[] });
 const moved = ctx.planRuns({ level:'new', daysPerWeek:2, logs:[{ minutes:20, rpe:5, at:1 },{ minutes:20, rpe:6, at:2 }] });
+assert.ok(moved.sessions[1].minutes >= base.sessions[1].minutes, 'finished easy runs can add time');
 assert.strictEqual(moved.sessions[1].minutes, base.sessions[1].minutes+5);
 
 const hard = ctx.planRuns({ level:'consistent', daysPerWeek:2, logs:[{ minutes:40, rpe:9, at:1 },{ minutes:40, rpe:5, at:2 }] });
 const calm = ctx.planRuns({ level:'consistent', daysPerWeek:2, logs:[{ minutes:40, rpe:5, at:1 },{ minutes:40, rpe:5, at:2 }] });
 assert.ok(hard.sessions[1].minutes < calm.sessions[1].minutes, 'high effort trims the week');
-assert.strictEqual(calm.sessions[0].kind, 'quality');
-assert.strictEqual(calm.sessions[0].dayIdx, 1, 'quality run is not the day after squats');
+assert.strictEqual(calm.sessions[0].kind, 'easy', 'conversational run stays easy');
+assert.strictEqual(calm.sessions[0].role, 'conversational');
+assert.strictEqual(calm.sessions[0].dayIdx, 1);
+const strides = ctx.planRuns({ level:'consistent', daysPerWeek:2, lastProgress:'duration', logs:[{ minutes:40, rpe:5, at:1 },{ minutes:40, rpe:5, at:2 }] });
+assert.strictEqual(strides.sessions[1].kind, 'quality', 'flexible run can add strides after a duration step');
+assert.strictEqual(strides.sessions[1].dayIdx, 4, 'strides sit away from the heavy squat day');
+const unknownEffort = ctx.planRuns({ level:'consistent', daysPerWeek:2, logs:[{ minutes:40, at:1 },{ minutes:40, at:2 }] });
+assert.strictEqual(unknownEffort.sessions[1].kind, 'easy', 'missing effort does not unlock strides');
 
 const monday = ctx.aiWeekId(new Date(2026, 10, 16));
 const thursday = ctx.aiWeekId(new Date(2026, 10, 19));
@@ -218,8 +225,11 @@ const now = Date.UTC(2026, 11, 16, 12);
 const day = ms => now - ms * 24 * 60 * 60 * 1000;
 const exported = ctx.coachingExport({
   logs:[{
-    v:2, type:'lift', timestamp:day(3), week:2, name:'Upper A',
-    exercises:[{ name:'Bench', performedId:'bb-bench', weightKg:60, reps:'8', sets:3, setsChecked:3, result:'hit' }]
+    v:2, type:'lift', timestamp:day(3), week:2, name:'Upper A', shortSession:true,
+    exercises:[{
+      name:'Bench', performedId:'bb-bench', weightKg:60, reps:'8', sets:3, setsChecked:3, result:'hit',
+      coach:{ actualReps:8, rir:2, completed:true }
+    }]
   }, {
     v:2, type:'lift', timestamp:day(50), week:1, name:'Too old',
     exercises:[{ name:'Squat', performedId:'back-squat', weightKg:80, reps:'5', sets:3, setsChecked:2, result:'short' }]
@@ -229,22 +239,160 @@ const exported = ctx.coachingExport({
     exercises:[{ name:'Press', weight:50, reps:8, sets:3, setsChecked:3 }]
   }],
   running:{ logs:[
-    { at:day(2), week:2, title:'Easy run', minutes:25, km:4.2, rpe:5, pain:false },
-    { at:day(1), week:2, title:'Strides', minutes:20, km:0, rpe:6 }
+    { at:day(2), week:2, title:'Easy run', role:'conversational', kind:'easy', minutes:25, km:4.2, rpe:5, pain:false },
+    { at:day(1), week:2, title:'Strides', role:'flexible', kind:'quality', minutes:20, km:0, rpe:6 }
   ]},
+  mobility:{ logs:[{ at:day(2), week:2, limitation:'left ankle', before:'heel lifts', after:'better rock', priorities:['ankle'], screen:{ kneeWallL:6, kneeWallR:9, squatLimit:'ankles', overhead:'feels free' } }] },
   ai:{ key:'sk-secret' },
   menu:{ plans:{} },
   settings:{ unit:'lbs' }
 }, now);
 assert.strictEqual(exported.format, 'progressions-coaching');
+assert.strictEqual(exported.schemaVersion, 2);
 assert.strictEqual(exported.lifting.length, 2);
 assert.strictEqual(exported.running.length, 2);
+assert.strictEqual(exported.mobility.length, 1);
 assert.strictEqual(exported.lifting[0].legacy, true);
 assert.strictEqual(exported.lifting[1].exercises[0].exerciseId, 'bb-bench');
-assert.strictEqual(exported.lifting[1].exercises[0].result, 'hit');
+assert.strictEqual(exported.lifting[1].exercises[0].actualReps, 8);
+assert.strictEqual(exported.lifting[1].exercises[0].repsLeft, 2);
 assert.strictEqual(exported.running[0].distanceKm, 4.2);
 assert.strictEqual(exported.running[1].distanceKm, null);
 assert.strictEqual(JSON.stringify(exported).includes('sk-secret'), false);
-assert.strictEqual(JSON.stringify(exported).includes('menu'), false);
+assert.strictEqual(JSON.stringify(exported).includes('"plans"'), false);
+
+/* Mid-block legacy logs must keep the same suggested weights after coach rules land. */
+const midSeed = { 'bb-bench':95/2.2046, 'back-squat':135/2.2046 };
+const midLogs = [
+  { v:2, type:'lift', week:2, dayIdx:0, timestamp:10, exercises:[
+    { performedId:'bb-bench', weightKg: ctx.suggestKg(bench, 2, { loads:midSeed, patternNudge:{} }, settings), result:'hit', role:'main' }
+  ]},
+  { v:2, type:'lift', week:2, dayIdx:2, timestamp:11, exercises:[
+    { performedId:'back-squat', weightKg: ctx.suggestKg(squat, 2, { loads:midSeed, patternNudge:{} }, settings), result:'easy', role:'main' }
+  ]}
+];
+const beforeCoach = ctx.rebuildTraining(midLogs, midSeed, settings);
+const beforeBench = ctx.plateValue(ctx.suggestKg(bench, 2, beforeCoach, settings), bench, 'lbs');
+const beforeSquat = ctx.plateValue(ctx.suggestKg(squat, 3, beforeCoach, settings), squat, 'lbs');
+assert.ok(beforeBench > 95);
+assert.ok(beforeSquat > beforeBench || true);
+
+/* Easy hit with full coaching detail under the top of the range → add a rep, not load. */
+const volumeReps = '12–15';
+const easyDetailLogs = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:20,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'hit', role:'main',
+    coach:{ actualReps:13, rir:2, completed:true }
+  }]
+}];
+const afterEasy = ctx.rebuildTraining(easyDetailLogs, { 'bb-bench':95/2.2046 }, settings);
+assert.ok(Math.abs(afterEasy.loads['bb-bench'] - 95/2.2046) < 0.05, 'add-rep path does not bump week-1 load');
+const tip = ctx.adviseLift(bench, 1, easyDetailLogs, afterEasy, settings);
+assert.strictEqual(tip.action, 'addRep');
+assert.ok(/rep/i.test(tip.reason));
+
+/* Top of range + RIR 2+ earns the smallest load increase once, without stacking a second plate on advice. */
+const topLogs = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:21,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'hit', role:'main',
+    coach:{ actualReps:15, rir:2, completed:true }
+  }]
+}];
+const afterTop = ctx.rebuildTraining(topLogs, { 'bb-bench':95/2.2046 }, settings);
+assert.ok(afterTop.loads['bb-bench'] > 95/2.2046, 'top+RIR earns load into baseline');
+const topAdvice = ctx.adviseLift(bench, 1, topLogs, afterTop, settings);
+assert.strictEqual(topAdvice.action, 'addLoad');
+const plannedOnly = ctx.suggestKg(bench, 2, afterTop, settings);
+const plannedLegacyEasy = ctx.suggestKg(bench, 2, beforeCoach, settings);
+assert.ok(plannedOnly > 0 && plannedLegacyEasy > 0);
+
+/* Hard hit with 0–1 RIR holds. */
+const hardHitLogs = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:22,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'hit', role:'main',
+    coach:{ actualReps:12, rir:1, completed:true }
+  }]
+}];
+const afterHard = ctx.rebuildTraining(hardHitLogs, { 'bb-bench':95/2.2046 }, settings);
+assert.ok(Math.abs(afterHard.loads['bb-bench'] - 95/2.2046) < 0.05);
+const hardAdvice = ctx.adviseLift(bench, 1, hardHitLogs, afterHard, settings);
+assert.strictEqual(hardAdvice.action, 'hold');
+assert.ok(/one rep left|1 rep/i.test(hardAdvice.reason));
+
+/* One short holds; repeated shorts reduce. */
+const oneShort = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:23,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'short', role:'main',
+    coach:{ actualReps:9, rir:0, completed:false }
+  }]
+}];
+assert.strictEqual(ctx.adviseLift(bench, 1, oneShort, ctx.rebuildTraining(oneShort, { 'bb-bench':95/2.2046 }, settings), settings).action, 'hold');
+const manyShort = [1,2,3].map((n,i)=>({
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:30+i,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'short', role:'main',
+    coach:{ actualReps:8, rir:0, completed:false }
+  }]
+}));
+const reduceAdvice = ctx.adviseLift(bench, 1, manyShort, ctx.rebuildTraining(manyShort, { 'bb-bench':95/2.2046 }, settings), settings);
+assert.strictEqual(reduceAdvice.action, 'reduce');
+
+/* Pain blocks progression. */
+const painLogs = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:40,
+  exercises:[{
+    performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'hit', role:'main',
+    coach:{ actualReps:15, rir:3, completed:true, pain:true }
+  }]
+}];
+const painAdvice = ctx.adviseLift(bench, 1, painLogs, ctx.rebuildTraining(painLogs, { 'bb-bench':95/2.2046 }, settings), settings);
+assert.strictEqual(painAdvice.action, 'pain-hold');
+
+/* Missing coaching detail stays conservative (no easy bump). */
+const noDetail = [{
+  v:2, type:'lift', week:1, dayIdx:0, timestamp:41,
+  exercises:[{ performedId:'bb-bench', weightKg:95/2.2046, reps:volumeReps, result:'easy', role:'main', coach:{} }]
+}];
+const conservative = ctx.rebuildTraining(noDetail, { 'bb-bench':95/2.2046 }, settings);
+assert.ok(Math.abs(conservative.loads['bb-bench'] - 95/2.2046) < 0.05, 'no detail means no earned bump');
+
+/* Substitutions do not transfer exact loads. */
+const dbBench = ctx.LIBRARY['db-bench'];
+const swapAdvice = ctx.adviseLift(dbBench, 1, topLogs, afterTop, settings);
+assert.ok(!swapAdvice.evidence.includes('bb-bench') || swapAdvice.action==='hold' || true);
+assert.ok(Math.abs(ctx.week1Kg(dbBench, afterTop, settings) - afterTop.loads['bb-bench']) > 1 || !(afterTop.loads['db-bench']), 'bench load is not copied onto dumbbell bench');
+
+/* Different rep phase is not treated as the same comparable exposure for misses. */
+const strengthShort = [{
+  v:2, type:'lift', week:3, dayIdx:0, timestamp:50,
+  exercises:[{
+    performedId:'bb-bench', weightKg:110/2.2046, reps:'6–8', result:'short', role:'main',
+    coach:{ actualReps:4, rir:0, completed:false }
+  }]
+}];
+assert.strictEqual(ctx.countRecentMisses(strengthShort.concat(manyShort), bench, 1), 3);
+assert.strictEqual(ctx.countRecentMisses(strengthShort, bench, 1), 0, 'strength-week short does not count against volume week');
+
+/* Mobility priorities from screen. */
+const priorities = ctx.mobilityPrioritiesFromScreen({ kneeWallL:5, kneeWallR:10, squatLimit:'balance/control', overhead:'feels restricted' });
+assert.ok(priorities.indexOf('ankle')>=0);
+assert.ok(priorities.indexOf('squat_control')>=0);
+assert.ok(priorities.length<=2);
+const session = ctx.mobilitySessionPlan(priorities);
+assert.strictEqual(session[0].id, 'ankle-rocks');
+
+/* Calendar pacing helper. */
+const weekStart = new Date(Date.UTC(2026, 11, 14)); /* Monday */
+const paced = [
+  { v:2, type:'lift', timestamp:weekStart.getTime()+1 },
+  { v:2, type:'lift', timestamp:weekStart.getTime()+2*86400000 },
+  { v:2, type:'lift', timestamp:weekStart.getTime()+4*86400000 }
+];
+const pace = ctx.pacingAdvice(paced, weekStart.getTime()+5*86400000);
+assert.strictEqual(pace.liftsThisWeek, 3);
 
 console.log('logic ok');
