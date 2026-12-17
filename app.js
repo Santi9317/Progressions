@@ -1,7 +1,7 @@
 /* Progressions. Self-paced days, a 4-week lifting wave, running that follows
    what you logged, and an optional model that stays inside a $3 weekly cap. */
 
-const APP_VERSION = '5';
+const APP_VERSION = '6';
 const SK = 'prog_v1';
 const FORWARD_PREVIEW_DAYS = 27;
 
@@ -1030,6 +1030,92 @@ function jumpToDay(dayIdx){
   showTab('today');
 }
 
+// Coaching exports deliberately project workout fields, never the full saved state.
+function coachingExport(source, now = Date.now()){
+  const since = now - 42 * 24 * 60 * 60 * 1000;
+  const rows = list => Array.isArray(list) ? list : [];
+  const inWindow = at => Number.isFinite(at) && at >= since && at <= now;
+  const number = value => Number.isFinite(value) ? value : null;
+  const label = value => typeof value === 'string' ? value : null;
+  const reps = value => typeof value === 'string' || Number.isFinite(value) ? value : null;
+  const date = ms => {
+    const d = new Date(ms);
+    return [d.getFullYear(), String(d.getMonth()+1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0')].join('-');
+  };
+  const lifting = [
+    ...rows(source.logs).filter(l => l?.type === 'lift' && l.v === 2).map(l => [l, false]),
+    ...rows(source.legacyLogs).filter(l => l?.type === 'lift').map(l => [l, true])
+  ].filter(([l]) => inWindow(l.timestamp)).sort(([a],[b]) => a.timestamp-b.timestamp)
+    .map(([l, legacy]) => ({
+      date: date(l.timestamp),
+      programWeek: number(l.week),
+      session: label(l.name),
+      legacy,
+      exercises: rows(l.exercises).filter(e => e && typeof e === 'object').map(e => ({
+        exercise: label(e.name),
+        exerciseId: legacy ? null : label(e.performedId),
+        weightKg: number(legacy ? e.weight : e.weightKg),
+        targetReps: reps(e.reps),
+        targetSets: number(e.sets),
+        setsChecked: number(e.setsChecked),
+        result: !legacy && ['hit', 'short', 'easy'].includes(e.result) ? e.result : null
+      }))
+    }));
+  // The same run can also be embedded in a day log. Read the run list only.
+  const running = rows(source.running?.logs).filter(r => r && inWindow(r.at))
+    .sort((a,b) => a.at-b.at).map(r => ({
+      date: date(r.at),
+      programWeek: number(r.week),
+      session: label(r.title),
+      minutes: number(r.minutes),
+      distanceKm: Number.isFinite(r.km) && r.km > 0 ? r.km : null,
+      effortOutOf10: number(r.rpe),
+      painReported: typeof r.pain === 'boolean' ? r.pain : null
+    }));
+  return {
+    format: 'progressions-coaching',
+    schemaVersion: 1,
+    window: { days: 42, from: date(since), through: date(now) },
+    notes: [
+      'Lifting reps and sets are targets, not measured actual counts. Sets checked are button taps.',
+      'Running effort and duration may contain app defaults if not entered. A null distance means unlogged.',
+      'Legacy lifting entries came from the previous program; check their weights before comparing across versions.'
+    ],
+    lifting,
+    running
+  };
+}
+
+async function exportForCoaching(){
+  const data = coachingExport(state);
+  if(!data.lifting.length && !data.running.length){
+    toast('No lifts or runs logged in the last 6 weeks.');
+    return;
+  }
+  const filename = 'Progressions-coaching-' + data.window.through + '.json';
+  const contents = JSON.stringify(data, null, 2);
+  if(typeof File === 'function' && navigator.canShare && navigator.share){
+    try{
+      const file = new File([contents], filename, { type:'application/json' });
+      if(navigator.canShare({ files:[file] })){
+        await navigator.share({ files:[file] });
+        return;
+      }
+    }catch(e){
+      if(e.name === 'AbortError') return;
+    }
+  }
+  const url = URL.createObjectURL(new Blob([contents], { type:'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 function onClick(e){
   const t = e.target;
   if(e.target && e.target.id==='modal-overlay'){ closeModal(); return; }
@@ -1132,6 +1218,7 @@ function onClick(e){
     return;
   }
   if(t.closest('#open-shop')){ mealsPane = 'shop'; showTab('meals'); return; }
+  if(t.closest('#export-coaching')){ exportForCoaching(); return; }
   if(t.closest('#save-settings')){ saveSettings(); toast('Saved'); return; }
   if(t.closest('#reset-week')){
     if(!confirm('Go back to day 1 of week 1? Logged sessions stay.')) return;
