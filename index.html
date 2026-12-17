@@ -280,6 +280,15 @@ button,.ex-name-btn,.mobility-item,.recipe-link,.shop-link{touch-action:manipula
 .edit-grid textarea,.edit-grid input,.edit-grid select{width:100%;font-family:var(--font);font-size:14px;border:0.5px solid var(--border2);border-radius:8px;padding:8px;background:var(--paper2);color:var(--ink);margin-top:4px}
 .edit-grid textarea{min-height:72px;resize:vertical}
 .edit-grid label{display:block;font-size:12px;font-weight:600;margin-top:10px}
+.coach-brief{background:linear-gradient(180deg,var(--paper2),var(--paper));border:0.5px solid var(--border);border-radius:12px;padding:12px 14px;margin:0 0 12px}
+.coach-brief-title{font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:var(--ink3);margin-bottom:8px}
+.coach-brief p{font-size:13px;line-height:1.45;margin:0 0 8px;color:var(--ink)}
+.coach-brief p:last-child{margin-bottom:0}
+.coach-advice{margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--paper2);border:0.5px solid var(--border)}
+.coach-advice p{margin:0 0 4px;font-size:13px;line-height:1.4}
+.coach-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}
+.coach-detail,.mobility-coach{margin-top:8px}
+.mobility-coach .info-card{padding:10px 12px}
 </style>
 </head>
 <body>
@@ -373,7 +382,7 @@ button,.ex-name-btn,.mobility-item,.recipe-link,.shop-link{touch-action:manipula
   <div class="settings-section">
     <div class="settings-section-label">Data</div>
     <div class="settings-row"><label for="export-coaching">Export for coaching</label><button type="button" class="text-btn" id="export-coaching">Export</button></div>
-    <div class="settings-note">Share or download a file with your last 6 weeks of lifts and runs. No API key, meal data, or other settings are included.</div>
+    <div class="settings-note">Share or download a file with your last 6 weeks of lifts, runs, and mobility notes. No API key, meal data, or other settings are included.</div>
     <div class="settings-row"><label>Back to day 1</label><button type="button" class="text-btn" id="reset-week">Reset</button></div>
     <div class="settings-row"><label>Clear training history</label><button type="button" class="danger-btn" id="clear-history">Clear</button></div>
   </div>

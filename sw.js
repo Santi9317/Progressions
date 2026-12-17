@@ -1,4 +1,4 @@
-const CACHE = 'progressions-v6';
+const CACHE = 'progressions-v7';
 const ASSETS = [
   './',
   './index.html',
