@@ -210,4 +210,41 @@ assert.strictEqual(ctx.weekHasActivity(1), true);
 const mealEstimate = ctx.estimateMilli('gpt-4o-mini', 6000, 4200);
 assert.ok(mealEstimate < 100000, 'a weekly menu stays under the single-call cap');
 
+const appSrc = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+const exportMatch = appSrc.match(/function coachingExport\([\s\S]*?\n\}\n\nasync function exportForCoaching/);
+assert.ok(exportMatch, 'coachingExport is defined in app.js');
+vm.runInContext(exportMatch[0].replace(/\n\nasync function exportForCoaching$/, ''), ctx);
+const now = Date.UTC(2026, 11, 16, 12);
+const day = ms => now - ms * 24 * 60 * 60 * 1000;
+const exported = ctx.coachingExport({
+  logs:[{
+    v:2, type:'lift', timestamp:day(3), week:2, name:'Upper A',
+    exercises:[{ name:'Bench', performedId:'bb-bench', weightKg:60, reps:'8', sets:3, setsChecked:3, result:'hit' }]
+  }, {
+    v:2, type:'lift', timestamp:day(50), week:1, name:'Too old',
+    exercises:[{ name:'Squat', performedId:'back-squat', weightKg:80, reps:'5', sets:3, setsChecked:2, result:'short' }]
+  }],
+  legacyLogs:[{
+    type:'lift', timestamp:day(10), week:1, name:'Old upper',
+    exercises:[{ name:'Press', weight:50, reps:8, sets:3, setsChecked:3 }]
+  }],
+  running:{ logs:[
+    { at:day(2), week:2, title:'Easy run', minutes:25, km:4.2, rpe:5, pain:false },
+    { at:day(1), week:2, title:'Strides', minutes:20, km:0, rpe:6 }
+  ]},
+  ai:{ key:'sk-secret' },
+  menu:{ plans:{} },
+  settings:{ unit:'lbs' }
+}, now);
+assert.strictEqual(exported.format, 'progressions-coaching');
+assert.strictEqual(exported.lifting.length, 2);
+assert.strictEqual(exported.running.length, 2);
+assert.strictEqual(exported.lifting[0].legacy, true);
+assert.strictEqual(exported.lifting[1].exercises[0].exerciseId, 'bb-bench');
+assert.strictEqual(exported.lifting[1].exercises[0].result, 'hit');
+assert.strictEqual(exported.running[0].distanceKm, 4.2);
+assert.strictEqual(exported.running[1].distanceKm, null);
+assert.strictEqual(JSON.stringify(exported).includes('sk-secret'), false);
+assert.strictEqual(JSON.stringify(exported).includes('menu'), false);
+
 console.log('logic ok');
